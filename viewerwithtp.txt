@@ -253,24 +253,10 @@ title.TextXAlignment = Enum.TextXAlignment.Left
 title.ZIndex = 13
 title.Parent = header
 
--- Minimize (-)
-local minBtn = Instance.new("TextButton")
-minBtn.Size = UDim2.fromOffset(28, 28)
-minBtn.Position = UDim2.new(1, -102, 0.5, -14)
-minBtn.BackgroundColor3 = Color3.fromRGB(42, 47, 58)
-minBtn.BackgroundTransparency = GUI_TRANSPARENCY
-minBtn.Text = "-"
-minBtn.TextColor3 = Color3.fromRGB(220, 225, 240)
-minBtn.Font = Enum.Font.GothamBold
-minBtn.TextSize = 16
-minBtn.ZIndex = 14
-minBtn.Parent = header
-Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
-
--- Destroy / Unload (🗑)
+-- Destroy / Unload (🗑) - kiri
 local unloadBtn = Instance.new("TextButton")
 unloadBtn.Size = UDim2.fromOffset(28, 28)
-unloadBtn.Position = UDim2.new(1, -68, 0.5, -14)
+unloadBtn.Position = UDim2.new(1, -102, 0.5, -14)
 unloadBtn.BackgroundColor3 = Color3.fromRGB(196, 118, 28)
 unloadBtn.BackgroundTransparency = GUI_TRANSPARENCY
 unloadBtn.Text = "🗑"
@@ -281,7 +267,21 @@ unloadBtn.ZIndex = 14
 unloadBtn.Parent = header
 Instance.new("UICorner", unloadBtn).CornerRadius = UDim.new(0, 6)
 
--- Close / Hide GUI (×)
+-- Minimize (-) - tengah (samping close)
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.fromOffset(28, 28)
+minBtn.Position = UDim2.new(1, -68, 0.5, -14)
+minBtn.BackgroundColor3 = Color3.fromRGB(42, 47, 58)
+minBtn.BackgroundTransparency = GUI_TRANSPARENCY
+minBtn.Text = "-"
+minBtn.TextColor3 = Color3.fromRGB(220, 225, 240)
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 16
+minBtn.ZIndex = 14
+minBtn.Parent = header
+Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
+
+-- Close / Hide GUI (×) - kanan
 local closeBtn = Instance.new("TextButton")
 closeBtn.Size = UDim2.fromOffset(28, 28)
 closeBtn.Position = UDim2.new(1, -34, 0.5, -14)
