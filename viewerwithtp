@@ -1,5 +1,3 @@
--- Player Viewer & Teleport GUI (Oldest-to-Newest + Pin + View-to-Top + LoopGoto + Toggle + Safe Close + Unload Confirm)
-
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
@@ -22,603 +20,440 @@ local function getGuiParent()
 end
 
 local guiParent = getGuiParent()
-if guiParent:FindFirstChild("PlayerTPGUI") then
-	guiParent.PlayerTPGUI:Destroy()
+local existing = guiParent:FindFirstChild("PlayerTPGUI")
+if existing then
+	existing:Destroy()
 end
 
-local MAIN_SIZE = UDim2.fromOffset(350, 390)
-local MAIN_POS = UDim2.new(0, 150, 0.5, -195)
-local HEADER_HEIGHT = 42
-local GUI_TRANSPARENCY = 0.55
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "PlayerTPGUI"
+screenGui.ResetOnSpawn = false
+screenGui.DisplayOrder = 999999
+screenGui.IgnoreGuiInset = true
+screenGui.Parent = guiParent
 
-local connections = {}
-local isUnloaded = false
-
-local selectedPlayer = nil
-local loopTargetPlayer = nil
-local pinnedPlayers = {} -- [Player] = true
-local joinOrder = {} -- [Player] = nomor urut join (terlama = kecil)
+-- State
+local pinnedUsers = {}
+local joinOrder = {}
 local joinCounter = 0
+local viewedPlayer = nil
+local loopTarget = nil
+local sortMode = "join" -- "join" | "pin" | "view"
+local isUnloaded = false
+local connections = {}
 
-local function trackConn(conn)
+local function track(conn)
 	table.insert(connections, conn)
 	return conn
 end
 
-local function registerJoinOrder(plr)
-	if plr and plr ~= localPlayer and not joinOrder[plr] then
+local function registerJoin(plr)
+	if not joinOrder[plr.UserId] then
 		joinCounter += 1
-		joinOrder[plr] = joinCounter
+		joinOrder[plr.UserId] = joinCounter
 	end
 end
 
-for _, plr in ipairs(Players:GetPlayers()) do
-	registerJoinOrder(plr)
+for _, p in ipairs(Players:GetPlayers()) do
+	registerJoin(p)
 end
 
-local function getRoot(plr)
-	local char = plr and plr.Character
-	return char and char:FindFirstChild("HumanoidRootPart")
-end
+-- Toggle Button
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Name = "ToggleButton"
+toggleBtn.Size = UDim2.fromOffset(110, 34)
+toggleBtn.Position = UDim2.new(0, 12, 0.5, -140)
+toggleBtn.BackgroundColor3 = Color3.fromRGB(24, 26, 32)
+toggleBtn.BackgroundTransparency = 0.45
+toggleBtn.TextColor3 = Color3.fromRGB(240, 244, 248)
+toggleBtn.Font = Enum.Font.GothamBold
+toggleBtn.TextSize = 12
+toggleBtn.Text = "Player TP"
+toggleBtn.Parent = screenGui
+Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 8)
 
-local function resetCameraToSelf()
-	local cam = workspace.CurrentCamera
-	local myHum = localPlayer and localPlayer.Character and localPlayer.Character:FindFirstChildOfClass("Humanoid")
-	if cam and myHum then
-		cam.CameraSubject = myHum
-	end
-end
+-- Main Frame (~55% transparency)
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "MainFrame"
+mainFrame.Size = UDim2.fromOffset(290, 320)
+mainFrame.Position = UDim2.new(0.5, -145, 0.5, -160)
+mainFrame.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+mainFrame.BackgroundTransparency = 0.55
+mainFrame.BorderSizePixel = 0
+mainFrame.Active = true
+mainFrame.Parent = screenGui
+Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 10)
 
-local function makeDraggable(handle, target)
-	handle.Active = true
+-- Drag-and-drop (MainFrame)
+do
 	local dragging = false
-	local dragStart, startPos
+	local dragInput, dragStart, startPos
 
-	trackConn(handle.InputBegan:Connect(function(input)
-		if isUnloaded then return end
+	track(mainFrame.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 			dragging = true
 			dragStart = input.Position
-			startPos = target.Position
+			startPos = mainFrame.Position
+			dragInput = input
 		end
 	end))
 
-	trackConn(UserInputService.InputChanged:Connect(function(input)
-		if isUnloaded or not dragging then return end
-		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+	track(UserInputService.InputChanged:Connect(function(input)
+		if dragging and input == dragInput then
 			local delta = input.Position - dragStart
-			target.Position = UDim2.new(
+			mainFrame.Position = UDim2.new(
 				startPos.X.Scale, startPos.X.Offset + delta.X,
 				startPos.Y.Scale, startPos.Y.Offset + delta.Y
 			)
 		end
 	end))
 
-	trackConn(UserInputService.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+	track(UserInputService.InputEnded:Connect(function(input)
+		if input == dragInput then
 			dragging = false
 		end
 	end))
 end
 
--- ScreenGui
-local gui = Instance.new("ScreenGui")
-gui.Name = "PlayerTPGUI"
-gui.ResetOnSpawn = false
-gui.IgnoreGuiInset = true
-gui.DisplayOrder = 999999
-gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-gui.Parent = guiParent
-
--- Floating Toggle Button
-local toggleBtn = Instance.new("TextButton")
-toggleBtn.Name = "ToggleButton"
-toggleBtn.Size = UDim2.fromOffset(126, 38)
-toggleBtn.Position = UDim2.new(0, 16, 0.5, -19)
-toggleBtn.BackgroundColor3 = Color3.fromRGB(28, 31, 39)
-toggleBtn.BackgroundTransparency = GUI_TRANSPARENCY
-toggleBtn.Text = "   Players: ON"
-toggleBtn.TextColor3 = Color3.fromRGB(240, 244, 255)
-toggleBtn.Font = Enum.Font.GothamBold
-toggleBtn.TextSize = 13
-toggleBtn.Active = true
-toggleBtn.ZIndex = 20
-toggleBtn.Parent = gui
-Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 10)
-
-local toggleStroke = Instance.new("UIStroke")
-toggleStroke.Color = Color3.fromRGB(56, 139, 253)
-toggleStroke.Transparency = 0.25
-toggleStroke.Thickness = 1.2
-toggleStroke.Parent = toggleBtn
-
-local dragGrip = Instance.new("TextButton")
-dragGrip.Name = "DragGrip"
-dragGrip.Size = UDim2.fromOffset(22, 38)
-dragGrip.Position = UDim2.fromOffset(0, 0)
-dragGrip.BackgroundColor3 = Color3.fromRGB(56, 139, 253)
-dragGrip.BackgroundTransparency = 0.45
-dragGrip.Text = "::"
-dragGrip.TextColor3 = Color3.fromRGB(255, 255, 255)
-dragGrip.Font = Enum.Font.GothamBold
-dragGrip.TextSize = 12
-dragGrip.ZIndex = 21
-dragGrip.Parent = toggleBtn
-Instance.new("UICorner", dragGrip).CornerRadius = UDim.new(0, 10)
-makeDraggable(dragGrip, toggleBtn)
-
--- Main Frame
-local main = Instance.new("Frame")
-main.Name = "Main"
-main.Size = MAIN_SIZE
-main.Position = MAIN_POS
-main.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
-main.BackgroundTransparency = GUI_TRANSPARENCY
-main.BorderSizePixel = 0
-main.Active = true
-main.Visible = true
-main.ZIndex = 10
-main.Parent = gui
-Instance.new("UICorner", main).CornerRadius = UDim.new(0, 12)
-
-local mainStroke = Instance.new("UIStroke")
-mainStroke.Color = Color3.fromRGB(55, 62, 78)
-mainStroke.Transparency = 0.3
-mainStroke.Thickness = 1
-mainStroke.Parent = main
-
 -- Header
 local header = Instance.new("Frame")
-header.Size = UDim2.new(1, 0, 0, HEADER_HEIGHT)
-header.BackgroundColor3 = Color3.fromRGB(28, 31, 39)
-header.BackgroundTransparency = GUI_TRANSPARENCY
-header.BorderSizePixel = 0
-header.ZIndex = 12
-header.Parent = main
-Instance.new("UICorner", header).CornerRadius = UDim.new(0, 12)
-makeDraggable(header, main)
+header.Size = UDim2.new(1, 0, 0, 36)
+header.BackgroundTransparency = 1
+header.Parent = mainFrame
 
 local title = Instance.new("TextLabel")
-title.Size = UDim2.new(1, -118, 1, 0)
-title.Position = UDim2.fromOffset(14, 0)
+title.Size = UDim2.new(1, -90, 1, 0)
+title.Position = UDim2.fromOffset(10, 0)
 title.BackgroundTransparency = 1
-title.Text = "Player TP (0)"
-title.TextColor3 = Color3.fromRGB(240, 244, 255)
-title.Font = Enum.Font.GothamBold
-title.TextSize = 15
 title.TextXAlignment = Enum.TextXAlignment.Left
-title.ZIndex = 13
+title.Font = Enum.Font.GothamBold
+title.TextSize = 13
+title.TextColor3 = Color3.fromRGB(255, 255, 255)
+title.Text = "Player Viewer & TP"
 title.Parent = header
 
--- Minimize (-)
-local minBtn = Instance.new("TextButton")
-minBtn.Size = UDim2.fromOffset(28, 28)
-minBtn.Position = UDim2.new(1, -102, 0.5, -14)
-minBtn.BackgroundColor3 = Color3.fromRGB(42, 47, 58)
-minBtn.BackgroundTransparency = GUI_TRANSPARENCY
-minBtn.Text = "-"
-minBtn.TextColor3 = Color3.fromRGB(220, 225, 240)
-minBtn.Font = Enum.Font.GothamBold
-minBtn.TextSize = 16
-minBtn.ZIndex = 14
-minBtn.Parent = header
-Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
+local sortBtn = Instance.new("TextButton")
+sortBtn.Size = UDim2.fromOffset(48, 24)
+sortBtn.Position = UDim2.new(1, -84, 0, 6)
+sortBtn.BackgroundColor3 = Color3.fromRGB(45, 50, 62)
+sortBtn.BackgroundTransparency = 0.35
+sortBtn.TextColor3 = Color3.fromRGB(230, 235, 240)
+sortBtn.Font = Enum.Font.GothamMedium
+sortBtn.TextSize = 11
+sortBtn.Text = "Join"
+sortBtn.Parent = header
+Instance.new("UICorner", sortBtn).CornerRadius = UDim.new(0, 6)
 
--- Destroy / Unload (🗑)
 local unloadBtn = Instance.new("TextButton")
-unloadBtn.Size = UDim2.fromOffset(28, 28)
-unloadBtn.Position = UDim2.new(1, -68, 0.5, -14)
-unloadBtn.BackgroundColor3 = Color3.fromRGB(196, 118, 28)
-unloadBtn.BackgroundTransparency = GUI_TRANSPARENCY
-unloadBtn.Text = "🗑"
+unloadBtn.Size = UDim2.fromOffset(28, 24)
+unloadBtn.Position = UDim2.new(1, -32, 0, 6)
+unloadBtn.BackgroundColor3 = Color3.fromRGB(140, 42, 48)
+unloadBtn.BackgroundTransparency = 0.3
 unloadBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 unloadBtn.Font = Enum.Font.GothamBold
-unloadBtn.TextSize = 13
-unloadBtn.ZIndex = 14
+unloadBtn.TextSize = 12
+unloadBtn.Text = "X"
 unloadBtn.Parent = header
 Instance.new("UICorner", unloadBtn).CornerRadius = UDim.new(0, 6)
 
--- Close / Hide GUI (×)
-local closeBtn = Instance.new("TextButton")
-closeBtn.Size = UDim2.fromOffset(28, 28)
-closeBtn.Position = UDim2.new(1, -34, 0.5, -14)
-closeBtn.BackgroundColor3 = Color3.fromRGB(165, 55, 68)
-closeBtn.BackgroundTransparency = GUI_TRANSPARENCY
-closeBtn.Text = "×"
-closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-closeBtn.Font = Enum.Font.GothamBold
-closeBtn.TextSize = 16
-closeBtn.ZIndex = 14
-closeBtn.Parent = header
-Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
-
--- Body
-local body = Instance.new("Frame")
-body.Size = UDim2.new(1, 0, 1, -HEADER_HEIGHT)
-body.Position = UDim2.fromOffset(0, HEADER_HEIGHT)
-body.BackgroundTransparency = 1
-body.ZIndex = 11
-body.Parent = main
-
-local searchBox = Instance.new("TextBox")
-searchBox.Size = UDim2.new(1, -116, 0, 34)
-searchBox.Position = UDim2.fromOffset(12, 12)
-searchBox.BackgroundColor3 = Color3.fromRGB(32, 36, 46)
-searchBox.BackgroundTransparency = GUI_TRANSPARENCY
-searchBox.PlaceholderText = "Cari nama / display name..."
-searchBox.PlaceholderColor3 = Color3.fromRGB(130, 140, 160)
-searchBox.Text = ""
-searchBox.TextColor3 = Color3.fromRGB(245, 248, 255)
-searchBox.Font = Enum.Font.Gotham
-searchBox.TextSize = 13
-searchBox.ClearTextOnFocus = false
-searchBox.ZIndex = 12
-searchBox.Parent = body
-Instance.new("UICorner", searchBox).CornerRadius = UDim.new(0, 8)
-
-local stopLoopBtn = Instance.new("TextButton")
-stopLoopBtn.Size = UDim2.fromOffset(96, 34)
-stopLoopBtn.Position = UDim2.new(1, -108, 0, 12)
-stopLoopBtn.BackgroundColor3 = Color3.fromRGB(165, 55, 68)
-stopLoopBtn.BackgroundTransparency = GUI_TRANSPARENCY
-stopLoopBtn.Text = "Stop Loop"
-stopLoopBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-stopLoopBtn.Font = Enum.Font.GothamBold
-stopLoopBtn.TextSize = 12
-stopLoopBtn.Visible = false
-stopLoopBtn.ZIndex = 12
-stopLoopBtn.Parent = body
-Instance.new("UICorner", stopLoopBtn).CornerRadius = UDim.new(0, 8)
-
-local list = Instance.new("ScrollingFrame")
-list.Size = UDim2.new(1, -24, 1, -66)
-list.Position = UDim2.fromOffset(12, 56)
-list.BackgroundColor3 = Color3.fromRGB(15, 17, 22)
-list.BackgroundTransparency = GUI_TRANSPARENCY
-list.BorderSizePixel = 0
-list.ScrollBarThickness = 5
-list.ScrollBarImageTransparency = 0.35
-list.CanvasSize = UDim2.fromOffset(0, 0)
-list.AutomaticCanvasSize = Enum.AutomaticSize.Y
-list.ZIndex = 12
-list.Parent = body
-Instance.new("UICorner", list).CornerRadius = UDim.new(0, 8)
+-- List
+local listFrame = Instance.new("ScrollingFrame")
+listFrame.Size = UDim2.new(1, -16, 1, -46)
+listFrame.Position = UDim2.fromOffset(8, 40)
+listFrame.BackgroundTransparency = 1
+listFrame.ScrollBarThickness = 4
+listFrame.CanvasSize = UDim2.fromOffset(0, 0)
+listFrame.Parent = mainFrame
 
 local layout = Instance.new("UIListLayout")
 layout.Padding = UDim.new(0, 6)
-layout.Parent = list
+layout.Parent = listFrame
 
-local pad = Instance.new("UIPadding")
-pad.PaddingTop = UDim.new(0, 6)
-pad.PaddingBottom = UDim.new(0, 6)
-pad.PaddingLeft = UDim.new(0, 6)
-pad.PaddingRight = UDim.new(0, 6)
-pad.Parent = list
+-- Confirm Unload Modal
+local confirmFrame = Instance.new("Frame")
+confirmFrame.Size = UDim2.fromOffset(220, 105)
+confirmFrame.Position = UDim2.new(0.5, -110, 0.5, -52)
+confirmFrame.BackgroundColor3 = Color3.fromRGB(28, 30, 38)
+confirmFrame.BackgroundTransparency = 0.15
+confirmFrame.Visible = false
+confirmFrame.ZIndex = 20
+confirmFrame.Parent = screenGui
+Instance.new("UICorner", confirmFrame).CornerRadius = UDim.new(0, 10)
 
--- Confirm Unload Dialog (Yes / No)
-local confirmBackdrop = Instance.new("Frame")
-confirmBackdrop.Size = UDim2.new(1, 0, 1, 0)
-confirmBackdrop.BackgroundColor3 = Color3.fromRGB(10, 12, 16)
-confirmBackdrop.BackgroundTransparency = GUI_TRANSPARENCY
-confirmBackdrop.BorderSizePixel = 0
-confirmBackdrop.Active = true
-confirmBackdrop.Visible = false
-confirmBackdrop.ZIndex = 30
-confirmBackdrop.Parent = gui
-
-local confirmBox = Instance.new("Frame")
-confirmBox.Size = UDim2.fromOffset(250, 126)
-confirmBox.Position = UDim2.new(0, 180, 0.5, -63)
-confirmBox.BackgroundColor3 = Color3.fromRGB(24, 27, 35)
-confirmBox.BackgroundTransparency = GUI_TRANSPARENCY
-confirmBox.BorderSizePixel = 0
-confirmBox.Active = true
-confirmBox.ZIndex = 31
-confirmBox.Parent = confirmBackdrop
-Instance.new("UICorner", confirmBox).CornerRadius = UDim.new(0, 12)
-
-local confirmStroke = Instance.new("UIStroke")
-confirmStroke.Color = Color3.fromRGB(196, 118, 28)
-confirmStroke.Transparency = 0.2
-confirmStroke.Thickness = 1.2
-confirmStroke.Parent = confirmBox
-
-local confirmTitle = Instance.new("TextLabel")
-confirmTitle.Size = UDim2.new(1, -24, 0, 24)
-confirmTitle.Position = UDim2.fromOffset(12, 12)
-confirmTitle.BackgroundTransparency = 1
-confirmTitle.Text = "Unload Player TP GUI?"
-confirmTitle.TextColor3 = Color3.fromRGB(255, 244, 225)
-confirmTitle.Font = Enum.Font.GothamBold
-confirmTitle.TextSize = 14
-confirmTitle.ZIndex = 32
-confirmTitle.Parent = confirmBox
-
-local confirmDesc = Instance.new("TextLabel")
-confirmDesc.Size = UDim2.new(1, -24, 0, 34)
-confirmDesc.Position = UDim2.fromOffset(12, 36)
-confirmDesc.BackgroundTransparency = 1
-confirmDesc.Text = "GUI, pin, dan loop goto akan dilepas."
-confirmDesc.TextColor3 = Color3.fromRGB(195, 203, 220)
-confirmDesc.Font = Enum.Font.Gotham
-confirmDesc.TextSize = 12
-confirmDesc.TextWrapped = true
-confirmDesc.ZIndex = 32
-confirmDesc.Parent = confirmBox
+local confirmText = Instance.new("TextLabel")
+confirmText.Size = UDim2.new(1, -16, 0, 48)
+confirmText.Position = UDim2.fromOffset(8, 8)
+confirmText.BackgroundTransparency = 1
+confirmText.TextColor3 = Color3.fromRGB(255, 255, 255)
+confirmText.Font = Enum.Font.GothamMedium
+confirmText.TextSize = 12
+confirmText.TextWrapped = true
+confirmText.ZIndex = 21
+confirmText.Text = "Unload Player Viewer & TP?"
+confirmText.Parent = confirmFrame
 
 local yesBtn = Instance.new("TextButton")
-yesBtn.Size = UDim2.fromOffset(106, 32)
-yesBtn.Position = UDim2.fromOffset(14, 80)
-yesBtn.BackgroundColor3 = Color3.fromRGB(185, 55, 68)
-yesBtn.BackgroundTransparency = GUI_TRANSPARENCY
-yesBtn.Text = "Yes"
+yesBtn.Size = UDim2.fromOffset(90, 30)
+yesBtn.Position = UDim2.new(0, 14, 1, -40)
+yesBtn.BackgroundColor3 = Color3.fromRGB(170, 45, 50)
 yesBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 yesBtn.Font = Enum.Font.GothamBold
-yesBtn.TextSize = 13
-yesBtn.ZIndex = 32
-yesBtn.Parent = confirmBox
-Instance.new("UICorner", yesBtn).CornerRadius = UDim.new(0, 8)
+yesBtn.TextSize = 12
+yesBtn.ZIndex = 21
+yesBtn.Text = "Yes"
+yesBtn.Parent = confirmFrame
+Instance.new("UICorner", yesBtn).CornerRadius = UDim.new(0, 6)
 
 local noBtn = Instance.new("TextButton")
-noBtn.Size = UDim2.fromOffset(106, 32)
-noBtn.Position = UDim2.fromOffset(130, 80)
-noBtn.BackgroundColor3 = Color3.fromRGB(52, 58, 72)
-noBtn.BackgroundTransparency = GUI_TRANSPARENCY
-noBtn.Text = "No"
-noBtn.TextColor3 = Color3.fromRGB(240, 244, 255)
+noBtn.Size = UDim2.fromOffset(90, 30)
+noBtn.Position = UDim2.new(1, -104, 1, -40)
+noBtn.BackgroundColor3 = Color3.fromRGB(60, 66, 78)
+noBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 noBtn.Font = Enum.Font.GothamBold
-noBtn.TextSize = 13
-noBtn.ZIndex = 32
-noBtn.Parent = confirmBox
-Instance.new("UICorner", noBtn).CornerRadius = UDim.new(0, 8)
+noBtn.TextSize = 12
+noBtn.ZIndex = 21
+noBtn.Text = "No"
+noBtn.Parent = confirmFrame
+Instance.new("UICorner", noBtn).CornerRadius = UDim.new(0, 6)
 
-local function refreshToggleVisual()
-	if isUnloaded then return end
-	local isOpen = main.Visible
-	toggleBtn.Text = isOpen and "   Players: ON" or "   Players: OFF"
-	toggleStroke.Color = isOpen and Color3.fromRGB(56, 139, 253) or Color3.fromRGB(95, 105, 125)
+local function resetCamera()
+	local cam = workspace.CurrentCamera
+	if cam and localPlayer.Character then
+		local hum = localPlayer.Character:FindFirstChildOfClass("Humanoid")
+		if hum then
+			cam.CameraSubject = hum
+		end
+	end
+	viewedPlayer = nil
 end
 
-local function setGuiVisible(state)
-	if isUnloaded then return end
-	main.Visible = state
-	refreshToggleVisual()
+local function setViewPlayer(plr)
+	local cam = workspace.CurrentCamera
+	if not cam then return end
+	if viewedPlayer == plr then
+		resetCamera()
+		return
+	end
+	local char = plr.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum then
+		cam.CameraSubject = hum
+		viewedPlayer = plr
+	end
 end
 
-local function setConfirmVisible(state)
-	if isUnloaded then return end
-	confirmBackdrop.Visible = state
-	unloadBtn.Active = not state
-end
-
-local function refreshLoopUi()
-	if isUnloaded then return end
-	local active = loopTargetPlayer ~= nil
-	stopLoopBtn.Visible = active
-	searchBox.Size = active and UDim2.new(1, -116, 0, 34) or UDim2.new(1, -24, 0, 34)
+local function teleportToPlayer(plr)
+	local myChar = localPlayer.Character
+	local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+	local targetChar = plr.Character
+	local targetRoot = targetChar and targetChar:FindFirstChild("HumanoidRootPart")
+	if myRoot and targetRoot then
+		myRoot.CFrame = targetRoot.CFrame * CFrame.new(0, 0, 3)
+	end
 end
 
 local function setLoopTarget(plr)
-	loopTargetPlayer = plr
-	refreshLoopUi()
+	loopTarget = plr
 end
 
-local function unloadScript()
-	if isUnloaded then return end
-	isUnloaded = true
-	selectedPlayer = nil
-	loopTargetPlayer = nil
-	table.clear(pinnedPlayers)
-	table.clear(joinOrder)
-	resetCameraToSelf()
-
-	for _, conn in ipairs(connections) do
-		if conn and conn.Connected then
-			conn:Disconnect()
+local function getSortedPlayers()
+	local list = {}
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= localPlayer then
+			table.insert(list, p)
 		end
 	end
-	table.clear(connections)
 
-	if gui and gui.Parent then
-		gui:Destroy()
-	end
+	table.sort(list, function(a, b)
+		local pinA = pinnedUsers[a.UserId] and 1 or 0
+		local pinB = pinnedUsers[b.UserId] and 1 or 0
+		if pinA ~= pinB then
+			return pinA > pinB
+		end
+
+		if sortMode == "view" then
+			local vA = (viewedPlayer == a) and 1 or 0
+			local vB = (viewedPlayer == b) and 1 or 0
+			if vA ~= vB then return vA > vB end
+		elseif sortMode == "pin" then
+			return a.Name:lower() < b.Name:lower()
+		end
+
+		return (joinOrder[a.UserId] or math.huge) < (joinOrder[b.UserId] or math.huge)
+	end)
+
+	return list
 end
 
-local function teleportToPlayer(targetPlr)
-	if not targetPlr or targetPlr == localPlayer then return end
-	local myRoot = getRoot(localPlayer)
-	local targetRoot = getRoot(targetPlr)
-	if myRoot and targetRoot then
-		myRoot.CFrame = targetRoot.CFrame * CFrame.new(0, 0, 3.5)
-	end
-end
-
-local function getSortPriority(plr)
-	local isPinned = pinnedPlayers[plr] == true
-	local isViewing = selectedPlayer == plr
-	if isPinned and isViewing then
-		return 0
-	elseif isPinned then
-		return 1
-	elseif isViewing then
-		return 2
-	else
-		return 3
-	end
-end
-
-local function refreshPlayerList()
+local function refreshList()
 	if isUnloaded then return end
-
-	for _, child in ipairs(list:GetChildren()) do
+	for _, child in ipairs(listFrame:GetChildren()) do
 		if child:IsA("Frame") then
 			child:Destroy()
 		end
 	end
 
-	local query = searchBox.Text:lower():gsub("^%s+", ""):gsub("%s+$", "")
-	local players = {}
-	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= localPlayer then
-			registerJoinOrder(plr)
-			table.insert(players, plr)
-		end
+	local players = getSortedPlayers()
+	for _, plr in ipairs(players) do
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, -6, 0, 36)
+		row.BackgroundColor3 = Color3.fromRGB(36, 40, 50)
+		row.BackgroundTransparency = 0.45
+		row.Parent = listFrame
+		Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+
+		local nameLbl = Instance.new("TextLabel")
+		nameLbl.Size = UDim2.new(1, -138, 1, 0)
+		nameLbl.Position = UDim2.fromOffset(8, 0)
+		nameLbl.BackgroundTransparency = 1
+		nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+		nameLbl.Font = Enum.Font.GothamMedium
+		nameLbl.TextSize = 11
+		nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+		nameLbl.TextColor3 = Color3.fromRGB(245, 248, 252)
+		nameLbl.Text = (pinnedUsers[plr.UserId] and "[PIN] " or "") .. plr.DisplayName
+		nameLbl.Parent = row
+
+		local pinBtn = Instance.new("TextButton")
+		pinBtn.Size = UDim2.fromOffset(32, 24)
+		pinBtn.Position = UDim2.new(1, -128, 0.5, -12)
+		pinBtn.BackgroundColor3 = pinnedUsers[plr.UserId] and Color3.fromRGB(215, 165, 45) or Color3.fromRGB(60, 65, 78)
+		pinBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		pinBtn.Font = Enum.Font.GothamBold
+		pinBtn.TextSize = 10
+		pinBtn.Text = "Pin"
+		pinBtn.Parent = row
+		Instance.new("UICorner", pinBtn).CornerRadius = UDim.new(0, 5)
+
+		local viewBtn = Instance.new("TextButton")
+		viewBtn.Size = UDim2.fromOffset(38, 24)
+		viewBtn.Position = UDim2.new(1, -92, 0.5, -12)
+		viewBtn.BackgroundColor3 = (viewedPlayer == plr) and Color3.fromRGB(45, 145, 215) or Color3.fromRGB(60, 65, 78)
+		viewBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		viewBtn.Font = Enum.Font.GothamBold
+		viewBtn.TextSize = 10
+		viewBtn.Text = "View"
+		viewBtn.Parent = row
+		Instance.new("UICorner", viewBtn).CornerRadius = UDim.new(0, 5)
+
+		local tpBtn = Instance.new("TextButton")
+		tpBtn.Size = UDim2.fromOffset(26, 24)
+		tpBtn.Position = UDim2.new(1, -50, 0.5, -12)
+		tpBtn.BackgroundColor3 = Color3.fromRGB(52, 155, 98)
+		tpBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		tpBtn.Font = Enum.Font.GothamBold
+		tpBtn.TextSize = 10
+		tpBtn.Text = "TP"
+		tpBtn.Parent = row
+		Instance.new("UICorner", tpBtn).CornerRadius = UDim.new(0, 5)
+
+		local loopBtn = Instance.new("TextButton")
+		loopBtn.Size = UDim2.fromOffset(20, 24)
+		loopBtn.Position = UDim2.new(1, -22, 0.5, -12)
+		loopBtn.BackgroundColor3 = (loopTarget == plr) and Color3.fromRGB(185, 75, 185) or Color3.fromRGB(60, 65, 78)
+		loopBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		loopBtn.Font = Enum.Font.GothamBold
+		loopBtn.TextSize = 10
+		loopBtn.Text = "L"
+		loopBtn.Parent = row
+		Instance.new("UICorner", loopBtn).CornerRadius = UDim.new(0, 5)
+
+		pinBtn.MouseButton1Click:Connect(function()
+			pinnedUsers[plr.UserId] = not pinnedUsers[plr.UserId] or nil
+			refreshList()
+		end)
+
+		viewBtn.MouseButton1Click:Connect(function()
+			setViewPlayer(plr)
+			refreshList()
+		end)
+
+		tpBtn.MouseButton1Click:Connect(function()
+			teleportToPlayer(plr)
+		end)
+
+		loopBtn.MouseButton1Click:Connect(function()
+			if loopTarget == plr then
+				setLoopTarget(nil)
+			else
+				setLoopTarget(plr)
+				teleportToPlayer(plr)
+			end
+			refreshList()
+		end)
 	end
 
-	-- Urutkan: Pin/View di atas, lalu terlama ke terbaru berdasarkan urutan join
-	table.sort(players, function(a, b)
-		local pa, pb = getSortPriority(a), getSortPriority(b)
-		if pa ~= pb then
-			return pa < pb
+	listFrame.CanvasSize = UDim2.fromOffset(0, layout.AbsoluteContentSize.Y + 8)
+end
+
+-- Controls
+track(toggleBtn.MouseButton1Click:Connect(function()
+	mainFrame.Visible = not mainFrame.Visible
+end))
+
+track(sortBtn.MouseButton1Click:Connect(function()
+	if sortMode == "join" then
+		sortMode = "pin"
+		sortBtn.Text = "Pin"
+	elseif sortMode == "pin" then
+		sortMode = "view"
+		sortBtn.Text = "View"
+	else
+		sortMode = "join"
+		sortBtn.Text = "Join"
+	end
+	refreshList()
+end))
+
+track(unloadBtn.MouseButton1Click:Connect(function()
+	confirmFrame.Visible = true
+end))
+
+track(noBtn.MouseButton1Click:Connect(function()
+	confirmFrame.Visible = false
+end))
+
+track(yesBtn.MouseButton1Click:Connect(function()
+	isUnloaded = true
+	loopTarget = nil
+	resetCamera()
+	for _, conn in ipairs(connections) do
+		pcall(function() conn:Disconnect() end)
+	end
+	table.clear(connections)
+	screenGui:Destroy()
+end))
+
+-- Auto-update player list
+track(Players.PlayerAdded:Connect(function(plr)
+	registerJoin(plr)
+	refreshList()
+end))
+
+track(Players.PlayerRemoving:Connect(function(plr)
+	if viewedPlayer == plr then
+		resetCamera()
+	end
+	if loopTarget == plr then
+		loopTarget = nil
+	end
+	refreshList()
+end))
+
+-- Loop-teleport heartbeat
+local lastLoop = 0
+track(RunService.Heartbeat:Connect(function()
+	if isUnloaded or not loopTarget then return end
+	local now = os.clock()
+	if now - lastLoop >= 0.35 then
+		lastLoop = now
+		if loopTarget.Parent == Players then
+			teleportToPlayer(loopTarget)
+		else
+			loopTarget = nil
+			refreshList()
 		end
-		return (joinOrder[a] or math.huge) < (joinOrder[b] or math.huge)
-	end)
+	end
+end))
 
-	local shownCount = 0
-
-	for _, plr in ipairs(players) do
-		local matchQuery = query == ""
-			or plr.Name:lower():find(query, 1, true)
-			or plr.DisplayName:lower():find(query, 1, true)
-
-		if matchQuery then
-			shownCount += 1
-
-			local isPinned = pinnedPlayers[plr] == true
-			local isViewing = selectedPlayer == plr
-			local isLooping = loopTargetPlayer == plr
-
-			local row = Instance.new("Frame")
-			row.Size = UDim2.new(1, 0, 0, 52)
-			row.BackgroundColor3 = isViewing and Color3.fromRGB(40, 62, 96)
-				or (isPinned and Color3.fromRGB(58, 49, 28) or Color3.fromRGB(28, 32, 42))
-			row.BackgroundTransparency = GUI_TRANSPARENCY
-			row.BorderSizePixel = 0
-			row.ZIndex = 13
-			row.Parent = list
-			Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
-
-			local myRoot = getRoot(localPlayer)
-			local targetRoot = getRoot(plr)
-			local distText = "Offline/NoRoot"
-			if myRoot and targetRoot then
-				distText = string.format("%.0f studs", (myRoot.Position - targetRoot.Position).Magnitude)
-			end
-
-			local prefix = (isPinned and "📌 " or "") .. (isViewing and "👁 " or "")
-			local lblName = Instance.new("TextLabel")
-			lblName.Size = UDim2.new(1, -186, 0, 20)
-			lblName.Position = UDim2.fromOffset(10, 5)
-			lblName.BackgroundTransparency = 1
-			lblName.Text = prefix .. ((plr.DisplayName == plr.Name) and plr.Name or string.format("%s (@%s)", plr.DisplayName, plr.Name))
-			lblName.TextColor3 = Color3.fromRGB(240, 244, 255)
-			lblName.Font = Enum.Font.GothamBold
-			lblName.TextSize = 12
-			lblName.TextXAlignment = Enum.TextXAlignment.Left
-			lblName.TextTruncate = Enum.TextTruncate.AtEnd
-			lblName.ZIndex = 14
-			lblName.Parent = row
-
-			local lblDist = Instance.new("TextLabel")
-			lblDist.Size = UDim2.new(1, -186, 0, 16)
-			lblDist.Position = UDim2.fromOffset(10, 27)
-			lblDist.BackgroundTransparency = 1
-			lblDist.Text = distText
-			lblDist.TextColor3 = Color3.fromRGB(145, 156, 178)
-			lblDist.Font = Enum.Font.Code
-			lblDist.TextSize = 11
-			lblDist.TextXAlignment = Enum.TextXAlignment.Left
-			lblDist.ZIndex = 14
-			lblDist.Parent = row
-
-			-- Pin Button
-			local pinBtn = Instance.new("TextButton")
-			pinBtn.Size = UDim2.fromOffset(30, 30)
-			pinBtn.Position = UDim2.new(1, -176, 0.5, -15)
-			pinBtn.BackgroundColor3 = isPinned and Color3.fromRGB(214, 158, 46) or Color3.fromRGB(52, 58, 72)
-			pinBtn.BackgroundTransparency = GUI_TRANSPARENCY
-			pinBtn.Text = "📌"
-			pinBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-			pinBtn.Font = Enum.Font.GothamBold
-			pinBtn.TextSize = 12
-			pinBtn.ZIndex = 14
-			pinBtn.Parent = row
-			Instance.new("UICorner", pinBtn).CornerRadius = UDim.new(0, 6)
-
-			-- View Button
-			local viewBtn = Instance.new("TextButton")
-			viewBtn.Size = UDim2.fromOffset(54, 30)
-			viewBtn.Position = UDim2.new(1, -142, 0.5, -15)
-			viewBtn.BackgroundColor3 = isViewing and Color3.fromRGB(214, 158, 46) or Color3.fromRGB(56, 139, 253)
-			viewBtn.BackgroundTransparency = GUI_TRANSPARENCY
-			viewBtn.Text = isViewing and "Unview" or "View"
-			viewBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-			viewBtn.Font = Enum.Font.GothamBold
-			viewBtn.TextSize = 11
-			viewBtn.ZIndex = 14
-			viewBtn.Parent = row
-			Instance.new("UICorner", viewBtn).CornerRadius = UDim.new(0, 6)
-
-			-- Loop Goto Button
-			local loopBtn = Instance.new("TextButton")
-			loopBtn.Size = UDim2.fromOffset(44, 30)
-			loopBtn.Position = UDim2.new(1, -84, 0.5, -15)
-			loopBtn.BackgroundColor3 = isLooping and Color3.fromRGB(196, 118, 28) or Color3.fromRGB(78, 88, 110)
-			loopBtn.BackgroundTransparency = GUI_TRANSPARENCY
-			loopBtn.Text = isLooping and "Stop" or "Loop"
-			loopBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-			loopBtn.Font = Enum.Font.GothamBold
-			loopBtn.TextSize = 11
-			loopBtn.ZIndex = 14
-			loopBtn.Parent = row
-			Instance.new("UICorner", loopBtn).CornerRadius = UDim.new(0, 6)
-
-			-- TP Button
-			local tpBtn = Instance.new("TextButton")
-			tpBtn.Size = UDim2.fromOffset(34, 30)
-			tpBtn.Position = UDim2.new(1, -36, 0.5, -15)
-			tpBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 102)
-			tpBtn.BackgroundTransparency = GUI_TRANSPARENCY
-			tpBtn.Text = "TP"
-			tpBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-			tpBtn.Font = Enum.Font.GothamBold
-			tpBtn.TextSize = 11
-			tpBtn.ZIndex = 14
-			tpBtn.Parent = row
-			Instance.new("UICorner", tpBtn).CornerRadius = UDim.new(0, 6)
-
-			trackConn(pinBtn.MouseButton1Click:Connect(function()
-				if isUnloaded then return end
-				pinnedPlayers[plr] = not pinnedPlayers[plr] or nil
-				refreshPlayerList()
-				list.CanvasPosition = Vector2.new(0, 0)
-			end))
-
-			trackConn(viewBtn.MouseButton1Click:Connect(function()
-				if isUnloaded then return end
-				local cam = workspace.CurrentCamera
-				if not cam then return end
-
-				if selectedPlayer == plr then
-					selectedPlayer = nil
-					resetCameraToSelf()
-				else
-					local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
-					if hum then
-						selectedPlayer = plr
-						cam.CameraSubject = hum
-					end
-				end
-				refreshPlayerList()
-				list.CanvasPosition = Vector2.new(0, 0)
-			end))
-
-			trackConn(loopBtn.MouseButton1Click:Connect(function()
-				if isUnloaded then return end
-				if loopTargetPlayer == plr then
-					setLoopTarget(nil)
-				else
-					setLoopTarget(plr)
-					teleportToPlayer(plr)
-				end
-				refreshPlay
+refreshList()
