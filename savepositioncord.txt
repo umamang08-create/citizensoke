@@ -1,0 +1,704 @@
+-- Save Position GUI (Confirm Yes/No Unload + Left-Aligned + Toggle + Safe Close + Oldest-to-Newest + ~55% Transparency + Goto Coordinate)
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local CoreGui = game:GetService("CoreGui")
+
+local player = Players.LocalPlayer
+local function getGuiParent()
+	local ok, pg = pcall(function()
+		return player:WaitForChild("PlayerGui", 5)
+	end)
+	if ok and pg then
+		return pg
+	end
+	local okCore, cg = pcall(function()
+		return gethui and gethui() or CoreGui
+	end)
+	return (okCore and cg) or workspace
+end
+
+local guiParent = getGuiParent()
+if guiParent:FindFirstChild("SavePosGUI") then
+	guiParent.SavePosGUI:Destroy()
+end
+
+local savedPositions = {} -- Terlama (1) -> Terbaru (akhir)
+local counter = 1
+local MAIN_SIZE = UDim2.fromOffset(310, 415)
+local MAIN_POS = UDim2.new(0, 150, 0.5, -207)
+local HEADER_HEIGHT = 42
+local GUI_TRANSPARENCY = 0.55
+
+local connections = {}
+local isUnloaded = false
+
+local function trackConn(conn)
+	table.insert(connections, conn)
+	return conn
+end
+
+local function getRoot()
+	local char = player and player.Character
+	return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function formatPos(cf)
+	local p = cf.Position
+	return string.format("%.1f, %.1f, %.1f", p.X, p.Y, p.Z)
+end
+
+local function parseCoordText(raw)
+	if type(raw) ~= "string" then return nil end
+	local cleaned = raw:gsub("[%(%)%[%]]", " "):gsub("[,;]+", " ")
+	local nums = {}
+	for token in cleaned:gmatch("[-+]?%d*%.?%d+") do
+		local n = tonumber(token)
+		if n then
+			table.insert(nums, n)
+			if #nums == 3 then break end
+		end
+	end
+	if #nums == 3 then
+		return Vector3.new(nums[1], nums[2], nums[3])
+	end
+	return nil
+end
+
+local function makeDraggable(handle, target)
+	handle.Active = true
+	local dragging = false
+	local dragStart, startPos
+
+	trackConn(handle.InputBegan:Connect(function(input)
+		if isUnloaded then return end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = target.Position
+		end
+	end))
+
+	trackConn(UserInputService.InputChanged:Connect(function(input)
+		if isUnloaded or not dragging then return end
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			local delta = input.Position - dragStart
+			target.Position = UDim2.new(
+				startPos.X.Scale, startPos.X.Offset + delta.X,
+				startPos.Y.Scale, startPos.Y.Offset + delta.Y
+			)
+		end
+	end))
+
+	trackConn(UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end))
+end
+
+-- ScreenGui
+local gui = Instance.new("ScreenGui")
+gui.Name = "SavePosGUI"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 999999
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = guiParent
+
+-- Floating Toggle Button (naik ~20% dari tengah layar)
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Name = "ToggleButton"
+toggleBtn.Size = UDim2.fromOffset(124, 38)
+toggleBtn.Position = UDim2.new(0, 16, 0.3, -19)
+toggleBtn.BackgroundColor3 = Color3.fromRGB(28, 31, 39)
+toggleBtn.BackgroundTransparency = GUI_TRANSPARENCY
+toggleBtn.Text = "   SavePos: ON"
+toggleBtn.TextColor3 = Color3.fromRGB(240, 244, 255)
+toggleBtn.Font = Enum.Font.GothamBold
+toggleBtn.TextSize = 13
+toggleBtn.Active = true
+toggleBtn.ZIndex = 20
+toggleBtn.Parent = gui
+Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 10)
+
+local toggleStroke = Instance.new("UIStroke")
+toggleStroke.Color = Color3.fromRGB(56, 139, 253)
+toggleStroke.Transparency = 0.25
+toggleStroke.Thickness = 1.2
+toggleStroke.Parent = toggleBtn
+
+local dragGrip = Instance.new("TextButton")
+dragGrip.Name = "DragGrip"
+dragGrip.Size = UDim2.fromOffset(22, 38)
+dragGrip.Position = UDim2.fromOffset(0, 0)
+dragGrip.BackgroundColor3 = Color3.fromRGB(56, 139, 253)
+dragGrip.BackgroundTransparency = 0.45
+dragGrip.Text = "::"
+dragGrip.TextColor3 = Color3.fromRGB(255, 255, 255)
+dragGrip.Font = Enum.Font.GothamBold
+dragGrip.TextSize = 12
+dragGrip.ZIndex = 21
+dragGrip.Parent = toggleBtn
+Instance.new("UICorner", dragGrip).CornerRadius = UDim.new(0, 10)
+makeDraggable(dragGrip, toggleBtn)
+
+-- Main Frame
+local main = Instance.new("Frame")
+main.Name = "Main"
+main.Size = MAIN_SIZE
+main.Position = MAIN_POS
+main.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+main.BackgroundTransparency = GUI_TRANSPARENCY
+main.BorderSizePixel = 0
+main.Active = true
+main.Visible = true
+main.ZIndex = 10
+main.Parent = gui
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 12)
+
+local mainStroke = Instance.new("UIStroke")
+mainStroke.Color = Color3.fromRGB(55, 62, 78)
+mainStroke.Transparency = 0.3
+mainStroke.Thickness = 1
+mainStroke.Parent = main
+
+-- Header
+local header = Instance.new("Frame")
+header.Size = UDim2.new(1, 0, 0, HEADER_HEIGHT)
+header.BackgroundColor3 = Color3.fromRGB(28, 31, 39)
+header.BackgroundTransparency = GUI_TRANSPARENCY
+header.BorderSizePixel = 0
+header.ZIndex = 12
+header.Parent = main
+Instance.new("UICorner", header).CornerRadius = UDim.new(0, 12)
+makeDraggable(header, main)
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -118, 1, 0)
+title.Position = UDim2.fromOffset(14, 0)
+title.BackgroundTransparency = 1
+title.Text = "Save Position"
+title.TextColor3 = Color3.fromRGB(240, 244, 255)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 15
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.ZIndex = 13
+title.Parent = header
+
+-- Minimize (-)
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.fromOffset(28, 28)
+minBtn.Position = UDim2.new(1, -102, 0.5, -14)
+minBtn.BackgroundColor3 = Color3.fromRGB(42, 47, 58)
+minBtn.BackgroundTransparency = GUI_TRANSPARENCY
+minBtn.Text = "-"
+minBtn.TextColor3 = Color3.fromRGB(220, 225, 240)
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 16
+minBtn.ZIndex = 14
+minBtn.Parent = header
+Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
+
+-- Destroy / Unload Script (🗑)
+local unloadBtn = Instance.new("TextButton")
+unloadBtn.Name = "UnloadButton"
+unloadBtn.Size = UDim2.fromOffset(28, 28)
+unloadBtn.Position = UDim2.new(1, -68, 0.5, -14)
+unloadBtn.BackgroundColor3 = Color3.fromRGB(196, 118, 28)
+unloadBtn.BackgroundTransparency = GUI_TRANSPARENCY
+unloadBtn.Text = "🗑"
+unloadBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+unloadBtn.Font = Enum.Font.GothamBold
+unloadBtn.TextSize = 13
+unloadBtn.ZIndex = 14
+unloadBtn.Parent = header
+Instance.new("UICorner", unloadBtn).CornerRadius = UDim.new(0, 6)
+
+-- Close / Hide GUI (×)
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.fromOffset(28, 28)
+closeBtn.Position = UDim2.new(1, -34, 0.5, -14)
+closeBtn.BackgroundColor3 = Color3.fromRGB(165, 55, 68)
+closeBtn.BackgroundTransparency = GUI_TRANSPARENCY
+closeBtn.Text = "×"
+closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 16
+closeBtn.ZIndex = 14
+closeBtn.Parent = header
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+
+-- Content area
+local body = Instance.new("Frame")
+body.Size = UDim2.new(1, 0, 1, -HEADER_HEIGHT)
+body.Position = UDim2.fromOffset(0, HEADER_HEIGHT)
+body.BackgroundTransparency = 1
+body.ZIndex = 11
+body.Parent = main
+
+local nameBox = Instance.new("TextBox")
+nameBox.Size = UDim2.new(1, -104, 0, 34)
+nameBox.Position = UDim2.fromOffset(12, 12)
+nameBox.BackgroundColor3 = Color3.fromRGB(32, 36, 46)
+nameBox.BackgroundTransparency = GUI_TRANSPARENCY
+nameBox.PlaceholderText = "Nama lokasi (opsional)..."
+nameBox.PlaceholderColor3 = Color3.fromRGB(130, 140, 160)
+nameBox.Text = ""
+nameBox.TextColor3 = Color3.fromRGB(245, 248, 255)
+nameBox.Font = Enum.Font.Gotham
+nameBox.TextSize = 13
+nameBox.ClearTextOnFocus = false
+nameBox.ZIndex = 12
+nameBox.Parent = body
+Instance.new("UICorner", nameBox).CornerRadius = UDim.new(0, 8)
+
+local saveBtn = Instance.new("TextButton")
+saveBtn.Size = UDim2.fromOffset(76, 34)
+saveBtn.Position = UDim2.new(1, -88, 0, 12)
+saveBtn.BackgroundColor3 = Color3.fromRGB(56, 139, 253)
+saveBtn.BackgroundTransparency = GUI_TRANSPARENCY
+saveBtn.Text = "+ Save"
+saveBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+saveBtn.Font = Enum.Font.GothamBold
+saveBtn.TextSize = 13
+saveBtn.ZIndex = 12
+saveBtn.Parent = body
+Instance.new("UICorner", saveBtn).CornerRadius = UDim.new(0, 8)
+
+-- Goto Coordinate Section
+local coordBox = Instance.new("TextBox")
+coordBox.Size = UDim2.new(1, -104, 0, 32)
+coordBox.Position = UDim2.fromOffset(12, 52)
+coordBox.BackgroundColor3 = Color3.fromRGB(26, 30, 39)
+coordBox.BackgroundTransparency = GUI_TRANSPARENCY
+coordBox.PlaceholderText = "Goto X, Y, Z..."
+coordBox.PlaceholderColor3 = Color3.fromRGB(130, 140, 160)
+coordBox.Text = ""
+coordBox.TextColor3 = Color3.fromRGB(245, 248, 255)
+coordBox.Font = Enum.Font.Code
+coordBox.TextSize = 11
+coordBox.ClearTextOnFocus = false
+coordBox.ZIndex = 12
+coordBox.Parent = body
+Instance.new("UICorner", coordBox).CornerRadius = UDim.new(0, 8)
+
+local gotoBtn = Instance.new("TextButton")
+gotoBtn.Size = UDim2.fromOffset(76, 32)
+gotoBtn.Position = UDim2.new(1, -88, 0, 52)
+gotoBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 102)
+gotoBtn.BackgroundTransparency = GUI_TRANSPARENCY
+gotoBtn.Text = "Goto"
+gotoBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+gotoBtn.Font = Enum.Font.GothamBold
+gotoBtn.TextSize = 12
+gotoBtn.ZIndex = 12
+gotoBtn.Parent = body
+Instance.new("UICorner", gotoBtn).CornerRadius = UDim.new(0, 8)
+
+local usePosBtn = Instance.new("TextButton")
+usePosBtn.Size = UDim2.fromOffset(72, 22)
+usePosBtn.Position = UDim2.fromOffset(12, 89)
+usePosBtn.BackgroundColor3 = Color3.fromRGB(52, 58, 72)
+usePosBtn.BackgroundTransparency = GUI_TRANSPARENCY
+usePosBtn.Text = "Use Pos"
+usePosBtn.TextColor3 = Color3.fromRGB(230, 236, 248)
+usePosBtn.Font = Enum.Font.GothamBold
+usePosBtn.TextSize = 10
+usePosBtn.ZIndex = 12
+usePosBtn.Parent = body
+Instance.new("UICorner", usePosBtn).CornerRadius = UDim.new(0, 6)
+
+local copyCoordBtn = Instance.new("TextButton")
+copyCoordBtn.Size = UDim2.fromOffset(54, 22)
+copyCoordBtn.Position = UDim2.fromOffset(90, 89)
+copyCoordBtn.BackgroundColor3 = Color3.fromRGB(78, 88, 110)
+copyCoordBtn.BackgroundTransparency = GUI_TRANSPARENCY
+copyCoordBtn.Text = "Copy"
+copyCoordBtn.TextColor3 = Color3.fromRGB(230, 236, 248)
+copyCoordBtn.Font = Enum.Font.GothamBold
+copyCoordBtn.TextSize = 10
+copyCoordBtn.ZIndex = 12
+copyCoordBtn.Parent = body
+Instance.new("UICorner", copyCoordBtn).CornerRadius = UDim.new(0, 6)
+
+local coordStatus = Instance.new("TextLabel")
+coordStatus.Size = UDim2.new(1, -162, 0, 22)
+coordStatus.Position = UDim2.fromOffset(150, 89)
+coordStatus.BackgroundTransparency = 1
+coordStatus.Text = "Siap"
+coordStatus.TextColor3 = Color3.fromRGB(165, 178, 200)
+coordStatus.Font = Enum.Font.Code
+coordStatus.TextSize = 10
+coordStatus.TextXAlignment = Enum.TextXAlignment.Right
+coordStatus.TextTruncate = Enum.TextTruncate.AtEnd
+coordStatus.ZIndex = 12
+coordStatus.Parent = body
+
+local list = Instance.new("ScrollingFrame")
+list.Size = UDim2.new(1, -24, 1, -126)
+list.Position = UDim2.fromOffset(12, 116)
+list.BackgroundColor3 = Color3.fromRGB(15, 17, 22)
+list.BackgroundTransparency = GUI_TRANSPARENCY
+list.BorderSizePixel = 0
+list.ScrollBarThickness = 5
+list.ScrollBarImageTransparency = 0.35
+list.CanvasSize = UDim2.fromOffset(0, 0)
+list.AutomaticCanvasSize = Enum.AutomaticSize.Y
+list.ZIndex = 12
+list.Parent = body
+Instance.new("UICorner", list).CornerRadius = UDim.new(0, 8)
+
+local layout = Instance.new("UIListLayout")
+layout.Padding = UDim.new(0, 6)
+layout.Parent = list
+
+local pad = Instance.new("UIPadding")
+pad.PaddingTop = UDim.new(0, 6)
+pad.PaddingBottom = UDim.new(0, 6)
+pad.PaddingLeft = UDim.new(0, 6)
+pad.PaddingRight = UDim.new(0, 6)
+pad.Parent = list
+
+-- Confirm Dialog (Yes / No)
+local confirmBackdrop = Instance.new("Frame")
+confirmBackdrop.Name = "ConfirmBackdrop"
+confirmBackdrop.Size = UDim2.new(1, 0, 1, 0)
+confirmBackdrop.BackgroundColor3 = Color3.fromRGB(10, 12, 16)
+confirmBackdrop.BackgroundTransparency = GUI_TRANSPARENCY
+confirmBackdrop.BorderSizePixel = 0
+confirmBackdrop.Active = true
+confirmBackdrop.Visible = false
+confirmBackdrop.ZIndex = 30
+confirmBackdrop.Parent = gui
+Instance.new("UICorner", confirmBackdrop).CornerRadius = UDim.new(0, 12)
+
+local confirmBox = Instance.new("Frame")
+confirmBox.Name = "ConfirmBox"
+confirmBox.Size = UDim2.fromOffset(250, 126)
+confirmBox.Position = UDim2.new(0, 180, 0.5, -63)
+confirmBox.BackgroundColor3 = Color3.fromRGB(24, 27, 35)
+confirmBox.BackgroundTransparency = GUI_TRANSPARENCY
+confirmBox.BorderSizePixel = 0
+confirmBox.Active = true
+confirmBox.ZIndex = 31
+confirmBox.Parent = confirmBackdrop
+Instance.new("UICorner", confirmBox).CornerRadius = UDim.new(0, 12)
+
+local confirmStroke = Instance.new("UIStroke")
+confirmStroke.Color = Color3.fromRGB(196, 118, 28)
+confirmStroke.Transparency = 0.2
+confirmStroke.Thickness = 1.2
+confirmStroke.Parent = confirmBox
+
+local confirmTitle = Instance.new("TextLabel")
+confirmTitle.Size = UDim2.new(1, -24, 0, 24)
+confirmTitle.Position = UDim2.fromOffset(12, 12)
+confirmTitle.BackgroundTransparency = 1
+confirmTitle.Text = "Unload / Destroy GUI?"
+confirmTitle.TextColor3 = Color3.fromRGB(255, 244, 225)
+confirmTitle.Font = Enum.Font.GothamBold
+confirmTitle.TextSize = 14
+confirmTitle.ZIndex = 32
+confirmTitle.Parent = confirmBox
+
+local confirmDesc = Instance.new("TextLabel")
+confirmDesc.Size = UDim2.new(1, -24, 0, 34)
+confirmDesc.Position = UDim2.fromOffset(12, 36)
+confirmDesc.BackgroundTransparency = 1
+confirmDesc.Text = "Semua posisi tersimpan akan dihapus."
+confirmDesc.TextColor3 = Color3.fromRGB(195, 203, 220)
+confirmDesc.Font = Enum.Font.Gotham
+confirmDesc.TextSize = 12
+confirmDesc.TextWrapped = true
+confirmDesc.ZIndex = 32
+confirmDesc.Parent = confirmBox
+
+local yesBtn = Instance.new("TextButton")
+yesBtn.Size = UDim2.fromOffset(106, 32)
+yesBtn.Position = UDim2.fromOffset(14, 80)
+yesBtn.BackgroundColor3 = Color3.fromRGB(185, 55, 68)
+yesBtn.BackgroundTransparency = GUI_TRANSPARENCY
+yesBtn.Text = "Yes"
+yesBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+yesBtn.Font = Enum.Font.GothamBold
+yesBtn.TextSize = 13
+yesBtn.ZIndex = 32
+yesBtn.Parent = confirmBox
+Instance.new("UICorner", yesBtn).CornerRadius = UDim.new(0, 8)
+
+local noBtn = Instance.new("TextButton")
+noBtn.Size = UDim2.fromOffset(106, 32)
+noBtn.Position = UDim2.fromOffset(130, 80)
+noBtn.BackgroundColor3 = Color3.fromRGB(52, 58, 72)
+noBtn.BackgroundTransparency = GUI_TRANSPARENCY
+noBtn.Text = "No"
+noBtn.TextColor3 = Color3.fromRGB(240, 244, 255)
+noBtn.Font = Enum.Font.GothamBold
+noBtn.TextSize = 13
+noBtn.ZIndex = 32
+noBtn.Parent = confirmBox
+Instance.new("UICorner", noBtn).CornerRadius = UDim.new(0, 8)
+
+local function refreshToggleVisual()
+	if isUnloaded then return end
+	local isOpen = main.Visible
+	toggleBtn.Text = isOpen and "   SavePos: ON" or "   SavePos: OFF"
+	toggleStroke.Color = isOpen and Color3.fromRGB(56, 139, 253) or Color3.fromRGB(95, 105, 125)
+end
+
+local function setGuiVisible(state)
+	if isUnloaded then return end
+	main.Visible = state
+	refreshToggleVisual()
+end
+
+local function setConfirmVisible(state)
+	if isUnloaded then return end
+	confirmBackdrop.Visible = state
+	unloadBtn.Active = not state
+end
+
+local function unloadScript()
+	if isUnloaded then return end
+	isUnloaded = true
+
+	for _, conn in ipairs(connections) do
+		if conn and conn.Connected then
+			conn:Disconnect()
+		end
+	end
+	table.clear(connections)
+	table.clear(savedPositions)
+
+	if gui and gui.Parent then
+		gui:Destroy()
+	end
+end
+
+trackConn(toggleBtn.MouseButton1Click:Connect(function()
+	setGuiVisible(not main.Visible)
+end))
+
+trackConn(unloadBtn.MouseButton1Click:Connect(function()
+	setConfirmVisible(true)
+end))
+
+trackConn(yesBtn.MouseButton1Click:Connect(function()
+	unloadScript()
+end))
+
+trackConn(noBtn.MouseButton1Click:Connect(function()
+	setConfirmVisible(false)
+end))
+
+trackConn(closeBtn.MouseButton1Click:Connect(function()
+	setGuiVisible(false)
+end))
+
+trackConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if isUnloaded or gameProcessed then return end
+	if input.KeyCode == Enum.KeyCode.F6 then
+		setGuiVisible(not main.Visible)
+	elseif input.KeyCode == Enum.KeyCode.Escape and confirmBackdrop.Visible then
+		setConfirmVisible(false)
+	end
+end))
+
+local function refreshList()
+	for _, child in ipairs(list:GetChildren()) do
+		if child:IsA("Frame") then
+			child:Destroy()
+		end
+	end
+
+	for i, item in ipairs(savedPositions) do
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 50)
+		row.BackgroundColor3 = Color3.fromRGB(28, 32, 42)
+		row.BackgroundTransparency = GUI_TRANSPARENCY
+		row.BorderSizePixel = 0
+		row.ZIndex = 13
+		row.Parent = list
+		Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
+
+		local lblName = Instance.new("TextLabel")
+		lblName.Size = UDim2.new(1, -124, 0, 20)
+		lblName.Position = UDim2.fromOffset(10, 5)
+		lblName.BackgroundTransparency = 1
+		lblName.Text = string.format("#%d %s", i, item.name)
+		lblName.TextColor3 = Color3.fromRGB(240, 244, 255)
+		lblName.Font = Enum.Font.GothamBold
+		lblName.TextSize = 13
+		lblName.TextXAlignment = Enum.TextXAlignment.Left
+		lblName.TextTruncate = Enum.TextTruncate.AtEnd
+		lblName.ZIndex = 14
+		lblName.Parent = row
+
+		local lblCoords = Instance.new("TextLabel")
+		lblCoords.Size = UDim2.new(1, -124, 0, 16)
+		lblCoords.Position = UDim2.fromOffset(10, 26)
+		lblCoords.BackgroundTransparency = 1
+		lblCoords.Text = formatPos(item.cframe)
+		lblCoords.TextColor3 = Color3.fromRGB(145, 156, 178)
+		lblCoords.Font = Enum.Font.Code
+		lblCoords.TextSize = 11
+		lblCoords.TextXAlignment = Enum.TextXAlignment.Left
+		lblCoords.ZIndex = 14
+		lblCoords.Parent = row
+
+		local tpBtn = Instance.new("TextButton")
+		tpBtn.Size = UDim2.fromOffset(52, 30)
+		tpBtn.Position = UDim2.new(1, -114, 0.5, -15)
+		tpBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 102)
+		tpBtn.BackgroundTransparency = GUI_TRANSPARENCY
+		tpBtn.Text = "TP"
+		tpBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		tpBtn.Font = Enum.Font.GothamBold
+		tpBtn.TextSize = 12
+		tpBtn.ZIndex = 14
+		tpBtn.Parent = row
+		Instance.new("UICorner", tpBtn).CornerRadius = UDim.new(0, 6)
+
+		local delBtn = Instance.new("TextButton")
+		delBtn.Size = UDim2.fromOffset(44, 30)
+		delBtn.Position = UDim2.new(1, -54, 0.5, -15)
+		delBtn.BackgroundColor3 = Color3.fromRGB(165, 55, 68)
+		delBtn.BackgroundTransparency = GUI_TRANSPARENCY
+		delBtn.Text = "Del"
+		delBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		delBtn.Font = Enum.Font.GothamBold
+		delBtn.TextSize = 12
+		delBtn.ZIndex = 14
+		delBtn.Parent = row
+		Instance.new("UICorner", delBtn).CornerRadius = UDim.new(0, 6)
+
+		trackConn(tpBtn.MouseButton1Click:Connect(function()
+			if isUnloaded then return end
+			local root = getRoot()
+			if root then
+				root.CFrame = item.cframe + Vector3.new(0, 2, 0)
+				coordStatus.Text = "TP #" .. i
+			end
+		end))
+
+		trackConn(delBtn.MouseButton1Click:Connect(function()
+			if isUnloaded then return end
+			table.remove(savedPositions, i)
+			refreshList()
+		end))
+	end
+end
+
+trackConn(usePosBtn.MouseButton1Click:Connect(function()
+	if isUnloaded then return end
+	local root = getRoot()
+	if not root then
+		coordStatus.Text = "No Root"
+		return
+	end
+	coordBox.Text = formatPos(root.CFrame)
+	coordStatus.Text = "Diambil"
+end))
+
+trackConn(gotoBtn.MouseButton1Click:Connect(function()
+	if isUnloaded then return end
+	local targetVec = parseCoordText(coordBox.Text)
+	if not targetVec then
+		coordStatus.Text = "Format salah"
+		return
+	end
+	local root = getRoot()
+	if not root then
+		coordStatus.Text = "No Root"
+		return
+	end
+	root.CFrame = CFrame.new(targetVec + Vector3.new(0, 2, 0))
+	coordStatus.Text = string.format("TP %.1f, %.1f, %.1f", targetVec.X, targetVec.Y, targetVec.Z)
+end))
+
+trackConn(copyCoordBtn.MouseButton1Click:Connect(function()
+	if isUnloaded then return end
+	local targetVec = parseCoordText(
+trackConn(gotoBtn.MouseButton1Click:Connect(function()
+	if isUnloaded then return end
+	local targetVec = parseCoordText(coordBox.Text)
+	if not targetVec then
+		coordStatus.Text = "Format salah"
+		return
+	end
+	local root = getRoot()
+	if not root then
+		coordStatus.Text = "No Root"
+		return
+	end
+	root.CFrame = CFrame.new(targetVec + Vector3.new(0, 2, 0))
+	coordStatus.Text = string.format("TP %.1f, %.1f, %.1f", targetVec.X, targetVec.Y, targetVec.Z)
+end))
+
+trackConn(copyCoordBtn.MouseButton1Click:Connect(function()
+	if isUnloaded then return end
+	local targetVec = parseCoordText(coordBox.Text)
+	local textOut
+	if targetVec then
+		textOut = string.format("%.1f, %.1f, %.1f", targetVec.X, targetVec.Y, targetVec.Z)
+	else
+		local root = getRoot()
+		if not root then
+			coordStatus.Text = "Kosong"
+			return
+		end
+		textOut = formatPos(root.CFrame)
+		coordBox.Text = textOut
+	end
+	if type(setclipboard) == "function" then
+		pcall(setclipboard, textOut)
+		coordStatus.Text = "Copied"
+	else
+		coordStatus.Text = "No clipboard"
+	end
+end))
+
+trackConn(saveBtn.MouseButton1Click:Connect(function()
+	if isUnloaded then return end
+	local root = getRoot()
+	if not root then return end
+
+	local label = nameBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+	if label == "" then
+		label = "Pos " .. counter
+	end
+	counter += 1
+
+	table.insert(savedPositions, {
+		name = label,
+		cframe = root.CFrame,
+	})
+	coordBox.Text = formatPos(root.CFrame)
+	nameBox.Text = ""
+	refreshList()
+
+	local orig = saveBtn.BackgroundColor3
+	saveBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 102)
+	saveBtn.Text = "Saved!"
+	task.delay(0.6, function()
+		if not isUnloaded and saveBtn and saveBtn.Parent then
+			saveBtn.BackgroundColor3 = orig
+			saveBtn.Text = "+ Save"
+		end
+	end)
+end))
+
+local minimized = false
+trackConn(minBtn.MouseButton1Click:Connect(function()
+	if isUnloaded then return end
+	minimized = not minimized
+	body.Visible = not minimized
+	minBtn.Text = minimized and "+" or "-"
+	TweenService:Create(main, TweenInfo.new(0.18, Enum.EasingStyle.Quad), {
+		Size = minimized and UDim2.fromOffset(310, HEADER_HEIGHT) or MAIN_SIZE
+	}):Play()
+end))
+
+refreshToggleVisual()
