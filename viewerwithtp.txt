@@ -176,11 +176,11 @@ gui.Parent = guiParent
 -- Floating Toggle Button
 local toggleBtn = Instance.new("TextButton")
 toggleBtn.Name = "ToggleButton"
-toggleBtn.Size = UDim2.fromOffset(126, 38)
+toggleBtn.Size = UDim2.fromOffset(146, 38)
 toggleBtn.Position = UDim2.new(0, 16, 0.5, -19)
 toggleBtn.BackgroundColor3 = Color3.fromRGB(28, 31, 39)
 toggleBtn.BackgroundTransparency = GUI_TRANSPARENCY
-toggleBtn.Text = "   Players: ON"
+toggleBtn.Text = "   Players TP: ON"
 toggleBtn.TextColor3 = Color3.fromRGB(240, 244, 255)
 toggleBtn.Font = Enum.Font.GothamBold
 toggleBtn.TextSize = 13
@@ -438,7 +438,7 @@ Instance.new("UICorner", noBtn).CornerRadius = UDim.new(0, 8)
 local function refreshToggleVisual()
 	if isUnloaded then return end
 	local isOpen = main.Visible
-	toggleBtn.Text = isOpen and "   Players: ON" or "   Players: OFF"
+	toggleBtn.Text = isOpen and "   Players TP: ON" or "   Players TP: OFF"
 	toggleStroke.Color = isOpen and Color3.fromRGB(56, 139, 253) or Color3.fromRGB(95, 105, 125)
 end
 
