@@ -1,4 +1,4 @@
--- Player Viewer & Teleport GUI (Oldest-to-Newest + Pin + View-to-Top + LoopGoto Auto-Rejoin + Toggle + Safe Close + Unload Confirm)
+-- Player Viewer & Teleport GUI (Oldest-to-Newest + Pin + View-to-Top + LoopGoto Auto-Rejoin + Server Timer/Rejoin Counter + Avatar Thumbnails + Toggle + Safe Close + Unload Confirm)
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -25,12 +25,16 @@ if guiParent:FindFirstChild("PlayerTPGUI") then
 	guiParent.PlayerTPGUI:Destroy()
 end
 
-local MAIN_SIZE = UDim2.fromOffset(350, 390)
-local MAIN_POS = UDim2.new(0, 150, 0.5, -195)
+local MAIN_SIZE = UDim2.fromOffset(382, 395)
+local MAIN_POS = UDim2.new(0, 150, 0.5, -197)
 local HEADER_HEIGHT = 42
 local GUI_TRANSPARENCY = 0.55
+local ROW_HEIGHT = 64
 
 local connections = {}
+local rowRefs = {} -- [UserId] = { row, avatarImg, lblDist, lblMeta, lblName, pinBtn, viewBtn, loopBtn }
+local avatarCache = {} -- [UserId] = rbxthumb/content string
+local avatarLoading = {} -- [UserId] = true
 local isUnloaded = false
 local isMinimized = false
 
@@ -41,20 +45,78 @@ local pinnedUserIds = {} -- [UserId] = true
 local joinOrder = {} -- [UserId] = nomor urut join (terlama = kecil)
 local joinCounter = 0
 
+local sessionStart = {} -- [UserId] = os.clock() saat masuk sesi ini
+local rejoinCount = {} -- [UserId] = jumlah rejoin di server ini
+local leftOnce = {} -- [UserId] = true jika pernah keluar dari server ini
+
 local function trackConn(conn)
 	table.insert(connections, conn)
 	return conn
 end
 
-local function registerJoinOrder(plr)
-	if plr and plr ~= localPlayer and not joinOrder[plr.UserId] then
-		joinCounter += 1
-		joinOrder[plr.UserId] = joinCounter
+local function formatDuration(sec)
+	sec = math.max(0, math.floor(sec or 0))
+	local h = math.floor(sec / 3600)
+	local m = math.floor((sec % 3600) / 60)
+	local s = sec % 60
+	if h > 0 then
+		return string.format("%dh,%dm,%ds", h, m, s)
 	end
+	return string.format("%dm,%ds", m, s)
+end
+
+local function registerJoinOrder(plr, isRejoinEvent)
+	if not plr or plr == localPlayer then return end
+	local uid = plr.UserId
+	if not joinOrder[uid] then
+		joinCounter += 1
+		joinOrder[uid] = joinCounter
+	end
+	if isRejoinEvent and leftOnce[uid] then
+		rejoinCount[uid] = (rejoinCount[uid] or 0) + 1
+		leftOnce[uid] = false
+	elseif rejoinCount[uid] == nil then
+		rejoinCount[uid] = 0
+	end
+	sessionStart[uid] = os.clock()
 end
 
 for _, plr in ipairs(Players:GetPlayers()) do
-	registerJoinOrder(plr)
+	registerJoinOrder(plr, false)
+end
+
+local function applyAvatarAsync(uid, imgLabel)
+	if not imgLabel or isUnloaded then return end
+	if avatarCache[uid] then
+		imgLabel.Image = avatarCache[uid]
+		return
+	end
+	if avatarLoading[uid] then return end
+	avatarLoading[uid] = true
+
+	task.spawn(function()
+		local content = nil
+		local ok, url = pcall(function()
+			return Players:GetUserThumbnailAsync(
+				uid,
+				Enum.ThumbnailType.HeadShot,
+				Enum.ThumbnailSize.Size100x100
+			)
+		end)
+		if ok and type(url) == "string" and #url > 0 then
+			content = url
+		else
+			content = string.format("rbxthumb://type=AvatarHeadShot&id=%d&w=150&h=150", uid)
+		end
+
+		avatarCache[uid] = content
+		avatarLoading[uid] = nil
+
+		local refs = rowRefs[uid]
+		if not isUnloaded and refs and refs.avatarImg and refs.avatarImg.Parent then
+			refs.avatarImg.Image = content
+		end
+	end)
 end
 
 local function getRoot(plr)
@@ -183,7 +245,7 @@ local title = Instance.new("TextLabel")
 title.Size = UDim2.new(1, -118, 1, 0)
 title.Position = UDim2.fromOffset(14, 0)
 title.BackgroundTransparency = 1
-title.Text = "Player TP (0)"
+title.Text = "Player TP (0 players)"
 title.TextColor3 = Color3.fromRGB(240, 244, 255)
 title.Font = Enum.Font.GothamBold
 title.TextSize = 15
@@ -418,6 +480,10 @@ local function unloadScript()
 	loopTargetUserId = nil
 	table.clear(pinnedUserIds)
 	table.clear(joinOrder)
+	table.clear(sessionStart)
+	table.clear(rejoinCount)
+	table.clear(leftOnce)
+	table.clear(rowRefs)
 	resetCameraToSelf()
 
 	for _, conn in ipairs(connections) do
@@ -455,9 +521,27 @@ local function getSortPriority(plr)
 	end
 end
 
+local function updateRowLiveStats(plr, refs)
+	if not refs or not plr or plr.Parent ~= Players then return end
+	local uid = plr.UserId
+
+	local myRoot = getRoot(localPlayer)
+	local targetRoot = getRoot(plr)
+	if myRoot and targetRoot then
+		refs.lblDist.Text = string.format("%.0f studs", (myRoot.Position - targetRoot.Position).Magnitude)
+	else
+		refs.lblDist.Text = "Offline/NoRoot"
+	end
+
+	local elapsed = sessionStart[uid] and (os.clock() - sessionStart[uid]) or 0
+	local times = rejoinCount[uid] or 0
+	refs.lblMeta.Text = string.format("in server (%s)\nrejoin sebanyak (%d times)", formatDuration(elapsed), times)
+end
+
 local function refreshPlayerList()
 	if isUnloaded then return end
 
+	table.clear(rowRefs)
 	for _, child in ipairs(list:GetChildren()) do
 		if child:IsA("Frame") then
 			child:Destroy()
@@ -468,7 +552,7 @@ local function refreshPlayerList()
 	local players = {}
 	for _, plr in ipairs(Players:GetPlayers()) do
 		if plr ~= localPlayer then
-			registerJoinOrder(plr)
+			registerJoinOrder(plr, false)
 			table.insert(players, plr)
 		end
 	end
@@ -491,13 +575,13 @@ local function refreshPlayerList()
 
 		if matchQuery then
 			shownCount += 1
-
-			local isPinned = pinnedUserIds[plr.UserId] == true
-			local isViewing = selectedUserId == plr.UserId
-			local isLooping = loopTargetUserId == plr.UserId
+			local uid = plr.UserId
+			local isPinned = pinnedUserIds[uid] == true
+			local isViewing = selectedUserId == uid
+			local isLooping = loopTargetUserId == uid
 
 			local row = Instance.new("Frame")
-			row.Size = UDim2.new(1, 0, 0, 52)
+			row.Size = UDim2.new(1, 0, 0, ROW_HEIGHT)
 			row.BackgroundColor3 = isViewing and Color3.fromRGB(40, 62, 96)
 				or (isPinned and Color3.fromRGB(58, 49, 28) or Color3.fromRGB(28, 32, 42))
 			row.BackgroundTransparency = GUI_TRANSPARENCY
@@ -506,17 +590,36 @@ local function refreshPlayerList()
 			row.Parent = list
 			Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
 
-			local myRoot = getRoot(localPlayer)
-			local targetRoot = getRoot(plr)
-			local distText = "Offline/NoRoot"
-			if myRoot and targetRoot then
-				distText = string.format("%.0f studs", (myRoot.Position - targetRoot.Position).Magnitude)
-			end
+			-- Avatar di sisi kiri baris
+			local avatarHolder = Instance.new("Frame")
+			avatarHolder.Size = UDim2.fromOffset(46, 46)
+			avatarHolder.Position = UDim2.new(0, 8, 0.5, -23)
+			avatarHolder.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
+			avatarHolder.BackgroundTransparency = 0.25
+			avatarHolder.BorderSizePixel = 0
+			avatarHolder.ZIndex = 14
+			avatarHolder.Parent = row
+			Instance.new("UICorner", avatarHolder).CornerRadius = UDim.new(0, 10)
+
+			local avatarStroke = Instance.new("UIStroke")
+			avatarStroke.Thickness = (isLooping or isViewing) and 1.6 or 1
+			avatarStroke.Transparency = 0.2
+			avatarStroke.Color = isLooping and Color3.fromRGB(196, 118, 28)
+				or (isViewing and Color3.fromRGB(56, 139, 253) or Color3.fromRGB(70, 78, 96))
+			avatarStroke.Parent = avatarHolder
+
+			local avatarImg = Instance.new("ImageLabel")
+			avatarImg.Size = UDim2.fromScale(1, 1)
+			avatarImg.BackgroundTransparency = 1
+			avatarImg.ScaleType = Enum.ScaleType.Crop
+			avatarImg.ZIndex = 15
+			avatarImg.Parent = avatarHolder
+			Instance.new("UICorner", avatarImg).CornerRadius = UDim.new(0, 10)
 
 			local prefix = (isPinned and "📌 " or "") .. (isViewing and "👁 " or "")
 			local lblName = Instance.new("TextLabel")
-			lblName.Size = UDim2.new(1, -186, 0, 20)
-			lblName.Position = UDim2.fromOffset(10, 5)
+			lblName.Size = UDim2.new(1, -242, 0, 18)
+			lblName.Position = UDim2.fromOffset(62, 5)
 			lblName.BackgroundTransparency = 1
 			lblName.Text = prefix .. ((plr.DisplayName == plr.Name) and plr.Name or string.format("%s (@%s)", plr.DisplayName, plr.Name))
 			lblName.TextColor3 = Color3.fromRGB(240, 244, 255)
@@ -528,16 +631,28 @@ local function refreshPlayerList()
 			lblName.Parent = row
 
 			local lblDist = Instance.new("TextLabel")
-			lblDist.Size = UDim2.new(1, -186, 0, 16)
-			lblDist.Position = UDim2.fromOffset(10, 27)
+			lblDist.Size = UDim2.new(0, 68, 0, 16)
+			lblDist.Position = UDim2.fromOffset(62, 24)
 			lblDist.BackgroundTransparency = 1
-			lblDist.Text = distText
-			lblDist.TextColor3 = Color3.fromRGB(145, 156, 178)
+			lblDist.TextColor3 = Color3.fromRGB(165, 176, 198)
 			lblDist.Font = Enum.Font.Code
-			lblDist.TextSize = 11
+			lblDist.TextSize = 10
 			lblDist.TextXAlignment = Enum.TextXAlignment.Left
 			lblDist.ZIndex = 14
 			lblDist.Parent = row
+
+			local lblMeta = Instance.new("TextLabel")
+			lblMeta.Size = UDim2.new(1, -242, 0, 28)
+			lblMeta.Position = UDim2.fromOffset(62, 36)
+			lblMeta.BackgroundTransparency = 1
+			lblMeta.TextColor3 = Color3.fromRGB(190, 200, 218)
+			lblMeta.Font = Enum.Font.GothamMedium
+			lblMeta.TextSize = 9
+			lblMeta.TextXAlignment = Enum.TextXAlignment.Left
+			lblMeta.TextYAlignment = Enum.TextYAlignment.Top
+			lblMeta.TextWrapped = true
+			lblMeta.ZIndex = 14
+			lblMeta.Parent = row
 
 			-- Pin Button
 			local pinBtn = Instance.new("TextButton")
@@ -595,9 +710,23 @@ local function refreshPlayerList()
 			tpBtn.Parent = row
 			Instance.new("UICorner", tpBtn).CornerRadius = UDim.new(0, 6)
 
+			local refs = {
+				row = row,
+				avatarImg = avatarImg,
+				lblName = lblName,
+				lblDist = lblDist,
+				lblMeta = lblMeta,
+				pinBtn = pinBtn,
+				viewBtn = viewBtn,
+				loopBtn = loopBtn,
+			}
+			rowRefs[uid] = refs
+			applyAvatarAsync(uid, avatarImg)
+			updateRowLiveStats(plr, refs)
+
 			pinBtn.MouseButton1Click:Connect(function()
 				if isUnloaded then return end
-				pinnedUserIds[plr.UserId] = not pinnedUserIds[plr.UserId] or nil
+				pinnedUserIds[uid] = not pinnedUserIds[uid] or nil
 				refreshPlayerList()
 				list.CanvasPosition = Vector2.new(0, 0)
 			end)
@@ -607,13 +736,13 @@ local function refreshPlayerList()
 				local cam = workspace.CurrentCamera
 				if not cam then return end
 
-				if selectedUserId == plr.UserId then
+				if selectedUserId == uid then
 					selectedUserId = nil
 					resetCameraToSelf()
 				else
 					local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
 					if hum then
-						selectedUserId = plr.UserId
+						selectedUserId = uid
 						cam.CameraSubject = hum
 					end
 				end
@@ -621,9 +750,9 @@ local function refreshPlayerList()
 				list.CanvasPosition = Vector2.new(0, 0)
 			end)
 
-						loopBtn.MouseButton1Click:Connect(function()
+			loopBtn.MouseButton1Click:Connect(function()
 				if isUnloaded then return end
-				if loopTargetUserId == plr.UserId then
+				if loopTargetUserId == uid then
 					setLoopTarget(nil)
 				else
 					setLoopTarget(plr)
@@ -631,6 +760,7 @@ local function refreshPlayerList()
 				end
 				refreshPlayerList()
 			end)
+
 			tpBtn.MouseButton1Click:Connect(function()
 				if isUnloaded then return end
 				teleportToPlayer(plr)
@@ -638,7 +768,8 @@ local function refreshPlayerList()
 		end
 	end
 
-	title.Text = string.format("Player TP (%d)", shownCount)
+	local unit = (shownCount == 1) and "player" or "players"
+	title.Text = string.format("Player TP (%d %s)", shownCount, unit)
 end
 
 -- Controls
@@ -679,9 +810,9 @@ trackConn(searchBox:GetPropertyChangedSignal("Text"):Connect(function()
 	refreshPlayerList()
 end))
 
--- PlayerAdded & PlayerRemoving (Auto-resume Loop & View on Rejoin)
+-- PlayerAdded & PlayerRemoving (Rejoin counter, timer reset, auto-resume Loop & View)
 trackConn(Players.PlayerAdded:Connect(function(plr)
-	registerJoinOrder(plr)
+	registerJoinOrder(plr, true)
 
 	if loopTargetUserId and plr.UserId == loopTargetUserId then
 		loopTargetPlayer = plr
@@ -709,18 +840,36 @@ trackConn(Players.PlayerAdded:Connect(function(plr)
 end))
 
 trackConn(Players.PlayerRemoving:Connect(function(plr)
+	if plr ~= localPlayer then
+		leftOnce[plr.UserId] = true
+		sessionStart[plr.UserId] = nil
+	end
 	if loopTargetPlayer == plr then
 		loopTargetPlayer = nil -- sengaja TIDAK reset loopTargetUserId
 	end
 	refreshPlayerList()
 end))
 
--- Loop-teleport heartbeat
+-- Live stats (1s) + Loop-teleport heartbeat (0.35s)
 local lastLoopTick = 0
+local lastStatsTick = 0
 trackConn(RunService.Heartbeat:Connect(function()
-	if isUnloaded or not loopTargetUserId then return end
+	if isUnloaded then return end
 	local now = os.clock()
-	if now - lastLoopTick >= 0.35 then
+
+	if now - lastStatsTick >= 1 then
+		lastStatsTick = now
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= localPlayer then
+				local refs = rowRefs[plr.UserId]
+				if refs then
+					updateRowLiveStats(plr, refs)
+				end
+			end
+		end
+	end
+
+	if loopTargetUserId and (now - lastLoopTick >= 0.35) then
 		lastLoopTick = now
 		local target = loopTargetPlayer
 		if not target or target.Parent ~= Players then
