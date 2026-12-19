@@ -1,4 +1,4 @@
--- Player Viewer & Teleport GUI (Oldest-to-Newest + Pin + View-to-Top + LoopGoto Auto-Rejoin + Server Timer/Rejoin Counter + Avatar Thumbnails + Toggle + Safe Close + Unload Confirm)
+-- Player Viewer & Teleport GUI (Oldest-to-Newest + Pin + View-to-Top + LoopGoto Auto-Rejoin + Server Timer/Rejoin Counter + Avatar Thumbnails + Goto Coordinate + Toggle + Safe Close + Unload Confirm)
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -37,6 +37,7 @@ local avatarCache = {} -- [UserId] = rbxthumb/content string
 local avatarLoading = {} -- [UserId] = true
 local isUnloaded = false
 local isMinimized = false
+local isCoordOpen = false
 
 local selectedUserId = nil
 local loopTargetUserId = nil
@@ -48,6 +49,8 @@ local joinCounter = 0
 local sessionStart = {} -- [UserId] = os.clock() saat masuk sesi ini
 local rejoinCount = {} -- [UserId] = jumlah rejoin di server ini
 local leftOnce = {} -- [UserId] = true jika pernah keluar dari server ini
+
+local savedCoord = nil -- Vector3 terakhir yang di-save
 
 local function trackConn(conn)
 	table.insert(connections, conn)
@@ -63,6 +66,28 @@ local function formatDuration(sec)
 		return string.format("%dh,%dm,%ds", h, m, s)
 	end
 	return string.format("%dm,%ds", m, s)
+end
+
+local function formatCoord(pos)
+	if not pos then return "-" end
+	return string.format("%.1f, %.1f, %.1f", pos.X, pos.Y, pos.Z)
+end
+
+local function parseCoordText(raw)
+	if type(raw) ~= "string" then return nil end
+	local cleaned = raw:gsub("[%(%)%[%]]", " "):gsub("[,;]+", " ")
+	local nums = {}
+	for token in cleaned:gmatch("[-+]?%d*%.?%d+") do
+		local n = tonumber(token)
+		if n then
+			table.insert(nums, n)
+			if #nums == 3 then break end
+		end
+	end
+	if #nums == 3 then
+		return Vector3.new(nums[1], nums[2], nums[3])
+	end
+	return nil
 end
 
 local function registerJoinOrder(plr, isRejoinEvent)
@@ -242,16 +267,31 @@ Instance.new("UICorner", header).CornerRadius = UDim.new(0, 12)
 makeDraggable(header, main)
 
 local title = Instance.new("TextLabel")
-title.Size = UDim2.new(1, -118, 1, 0)
+title.Size = UDim2.new(1, -176, 1, 0)
 title.Position = UDim2.fromOffset(14, 0)
 title.BackgroundTransparency = 1
 title.Text = "Player TP (0 players)"
 title.TextColor3 = Color3.fromRGB(240, 244, 255)
 title.Font = Enum.Font.GothamBold
-title.TextSize = 15
+title.TextSize = 14
 title.TextXAlignment = Enum.TextXAlignment.Left
+title.TextTruncate = Enum.TextTruncate.AtEnd
 title.ZIndex = 13
 title.Parent = header
+
+-- Coord Menu Toggle (📍)
+local coordBtn = Instance.new("TextButton")
+coordBtn.Size = UDim2.fromOffset(54, 28)
+coordBtn.Position = UDim2.new(1, -162, 0.5, -14)
+coordBtn.BackgroundColor3 = Color3.fromRGB(52, 58, 72)
+coordBtn.BackgroundTransparency = GUI_TRANSPARENCY
+coordBtn.Text = "Coord"
+coordBtn.TextColor3 = Color3.fromRGB(240, 244, 255)
+coordBtn.Font = Enum.Font.GothamBold
+coordBtn.TextSize = 11
+coordBtn.ZIndex = 14
+coordBtn.Parent = header
+Instance.new("UICorner", coordBtn).CornerRadius = UDim.new(0, 6)
 
 -- Destroy / Unload (🗑) - kiri
 local unloadBtn = Instance.new("TextButton")
@@ -332,6 +372,106 @@ stopLoopBtn.Visible = false
 stopLoopBtn.ZIndex = 12
 stopLoopBtn.Parent = body
 Instance.new("UICorner", stopLoopBtn).CornerRadius = UDim.new(0, 8)
+
+-- Goto Coordinate Panel
+local coordPanel = Instance.new("Frame")
+coordPanel.Name = "CoordPanel"
+coordPanel.Size = UDim2.new(1, -24, 0, 96)
+coordPanel.Position = UDim2.fromOffset(12, 54)
+coordPanel.BackgroundColor3 = Color3.fromRGB(24, 28, 38)
+coordPanel.BackgroundTransparency = GUI_TRANSPARENCY
+coordPanel.BorderSizePixel = 0
+coordPanel.Visible = false
+coordPanel.ZIndex = 13
+coordPanel.Parent = body
+Instance.new("UICorner", coordPanel).CornerRadius = UDim.new(0, 8)
+
+local coordStroke = Instance.new("UIStroke")
+coordStroke.Color = Color3.fromRGB(56, 139, 253)
+coordStroke.Transparency = 0.45
+coordStroke.Thickness = 1
+coordStroke.Parent = coordPanel
+
+local coordInput = Instance.new("TextBox")
+coordInput.Size = UDim2.new(1, -92, 0, 30)
+coordInput.Position = UDim2.fromOffset(8, 8)
+coordInput.BackgroundColor3 = Color3.fromRGB(16, 19, 26)
+coordInput.BackgroundTransparency = 0.25
+coordInput.PlaceholderText = "X, Y, Z (contoh: 120.5, 15, -40)"
+coordInput.PlaceholderColor3 = Color3.fromRGB(130, 140, 160)
+coordInput.Text = ""
+coordInput.TextColor3 = Color3.fromRGB(245, 248, 255)
+coordInput.Font = Enum.Font.Code
+coordInput.TextSize = 11
+coordInput.ClearTextOnFocus = false
+coordInput.ZIndex = 14
+coordInput.Parent = coordPanel
+Instance.new("UICorner", coordInput).CornerRadius = UDim.new(0, 6)
+
+local gotoCoordBtn = Instance.new("TextButton")
+gotoCoordBtn.Size = UDim2.fromOffset(76, 30)
+gotoCoordBtn.Position = UDim2.new(1, -84, 0, 8)
+gotoCoordBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 102)
+gotoCoordBtn.BackgroundTransparency = GUI_TRANSPARENCY
+gotoCoordBtn.Text = "Goto"
+gotoCoordBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+gotoCoordBtn.Font = Enum.Font.GothamBold
+gotoCoordBtn.TextSize = 12
+gotoCoordBtn.ZIndex = 14
+gotoCoordBtn.Parent = coordPanel
+Instance.new("UICorner", gotoCoordBtn).CornerRadius = UDim.new(0, 6)
+
+local saveCoordBtn = Instance.new("TextButton")
+saveCoordBtn.Size = UDim2.fromOffset(78, 26)
+saveCoordBtn.Position = UDim2.fromOffset(8, 44)
+saveCoordBtn.BackgroundColor3 = Color3.fromRGB(56, 139, 253)
+saveCoordBtn.BackgroundTransparency = GUI_TRANSPARENCY
+saveCoordBtn.Text = "Save Pos"
+saveCoordBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+saveCoordBtn.Font = Enum.Font.GothamBold
+saveCoordBtn.TextSize = 11
+saveCoordBtn.ZIndex = 14
+saveCoordBtn.Parent = coordPanel
+Instance.new("UICorner", saveCoordBtn).CornerRadius = UDim.new(0, 6)
+
+local copyCoordBtn = Instance.new("TextButton")
+copyCoordBtn.Size = UDim2.fromOffset(62, 26)
+copyCoordBtn.Position = UDim2.fromOffset(92, 44)
+copyCoordBtn.BackgroundColor3 = Color3.fromRGB(78, 88, 110)
+copyCoordBtn.BackgroundTransparency = GUI_TRANSPARENCY
+copyCoordBtn.Text = "Copy"
+copyCoordBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+copyCoordBtn.Font = Enum.Font.GothamBold
+copyCoordBtn.TextSize = 11
+copyCoordBtn.ZIndex = 14
+copyCoordBtn.Parent = coordPanel
+Instance.new("UICorner", copyCoordBtn).CornerRadius = UDim.new(0, 6)
+
+local clearCoordBtn = Instance.new("TextButton")
+clearCoordBtn.Size = UDim2.fromOffset(62, 26)
+clearCoordBtn.Position = UDim2.fromOffset(160, 44)
+clearCoordBtn.BackgroundColor3 = Color3.fromRGB(165, 55, 68)
+clearCoordBtn.BackgroundTransparency = GUI_TRANSPARENCY
+clearCoordBtn.Text = "Clear"
+clearCoordBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+clearCoordBtn.Font = Enum.Font.GothamBold
+clearCoordBtn.TextSize = 11
+clearCoordBtn.ZIndex = 14
+clearCoordBtn.Parent = coordPanel
+Instance.new("UICorner", clearCoordBtn).CornerRadius = UDim.new(0, 6)
+
+local coordStatus = Instance.new("TextLabel")
+coordStatus.Size = UDim2.new(1, -16, 0, 18)
+coordStatus.Position = UDim2.fromOffset(8, 74)
+coordStatus.BackgroundTransparency = 1
+coordStatus.Text = "Saved: - | Masukkan X, Y, Z"
+coordStatus.TextColor3 = Color3.fromRGB(185, 198, 220)
+coordStatus.Font = Enum.Font.Code
+coordStatus.TextSize = 10
+coordStatus.TextXAlignment = Enum.TextXAlignment.Left
+coordStatus.TextTruncate = Enum.TextTruncate.AtEnd
+coordStatus.ZIndex = 14
+coordStatus.Parent = coordPanel
 
 local list = Instance.new("ScrollingFrame")
 list.Size = UDim2.new(1, -24, 1, -66)
@@ -435,6 +575,19 @@ noBtn.ZIndex = 32
 noBtn.Parent = confirmBox
 Instance.new("UICorner", noBtn).CornerRadius = UDim.new(0, 8)
 
+local function refreshCoordLayout()
+	if isUnloaded then return end
+	coordPanel.Visible = isCoordOpen
+	coordBtn.BackgroundColor3 = isCoordOpen and Color3.fromRGB(56, 139, 253) or Color3.fromRGB(52, 58, 72)
+	if isCoordOpen then
+		list.Position = UDim2.fromOffset(12, 158)
+		list.Size = UDim2.new(1, -24, 1, -168)
+	else
+		list.Position = UDim2.fromOffset(12, 56)
+		list.Size = UDim2.new(1, -24, 1, -66)
+	end
+end
+
 local function refreshToggleVisual()
 	if isUnloaded then return end
 	local isOpen = main.Visible
@@ -478,6 +631,7 @@ local function unloadScript()
 	selectedUserId = nil
 	loopTargetPlayer = nil
 	loopTargetUserId = nil
+	savedCoord = nil
 	table.clear(pinnedUserIds)
 	table.clear(joinOrder)
 	table.clear(sessionStart)
@@ -505,6 +659,14 @@ local function teleportToPlayer(targetPlr)
 	if myRoot and targetRoot then
 		myRoot.CFrame = targetRoot.CFrame * CFrame.new(0, 0, 3.5)
 	end
+end
+
+local function teleportToCoord(vec3)
+	if not vec3 then return false end
+	local myRoot = getRoot(localPlayer)
+	if not myRoot then return false end
+	myRoot.CFrame = CFrame.new(vec3)
+	return true
 end
 
 local function getSortPriority(plr)
@@ -781,6 +943,66 @@ trackConn(closeBtn.MouseButton1Click:Connect(function()
 	setGuiVisible(false)
 end))
 
+trackConn(coordBtn.MouseButton1Click:Connect(function()
+	if isUnloaded then return end
+	isCoordOpen = not isCoordOpen
+	refreshCoordLayout()
+end))
+
+trackConn(saveCoordBtn.MouseButton1Click:Connect(function()
+	if isUnloaded then return end
+	local root = getRoot(localPlayer)
+	if not root then
+		coordStatus.Text = "Saved: - | Root tidak ditemukan"
+		return
+	end
+	savedCoord = root.Position
+	coordInput.Text = formatCoord(savedCoord)
+	coordStatus.Text = "Saved: " .. formatCoord(savedCoord)
+end))
+
+trackConn(gotoCoordBtn.MouseButton1Click:Connect(function()
+	if isUnloaded then return end
+	local targetVec = parseCoordText(coordInput.Text) or savedCoord
+	if not targetVec then
+		coordStatus.Text = "Format salah! Pakai X, Y, Z"
+		return
+	end
+	if teleportToCoord(targetVec) then
+		coordStatus.Text = "TP ke: " .. formatCoord(targetVec)
+	else
+		coordStatus.Text = "Gagal TP (Root tidak ada)"
+	end
+end))
+
+trackConn(copyCoordBtn.MouseButton1Click:Connect(function()
+	if isUnloaded then return end
+	local targetVec = parseCoordText(coordInput.Text) or savedCoord
+	if not targetVec then
+		local root = getRoot(localPlayer)
+		targetVec = root and root.Position
+	end
+	if not targetVec then
+		coordStatus.Text = "Tidak ada koordinat untuk di-copy"
+		return
+	end
+	local textOut = formatCoord(targetVec)
+	if type(setclipboard) == "function" then
+		pcall(setclipboard, textOut)
+		coordStatus.Text = "Copied: " .. textOut
+	else
+		coordInput.Text = textOut
+		coordStatus.Text = "Clipboard tdk tersedia, diisi ke box"
+	end
+end))
+
+trackConn(clearCoordBtn.MouseButton1Click:Connect(function()
+	if isUnloaded then return end
+	savedCoord = nil
+	coordInput.Text = ""
+	coordStatus.Text = "Saved: - | Dihapus"
+end))
+
 trackConn(minBtn.MouseButton1Click:Connect(function()
 	if isUnloaded then return end
 	isMinimized = not isMinimized
@@ -882,6 +1104,7 @@ trackConn(RunService.Heartbeat:Connect(function()
 	end
 end))
 
+refreshCoordLayout()
 refreshLoopUi()
 refreshToggleVisual()
 refreshPlayerList()
