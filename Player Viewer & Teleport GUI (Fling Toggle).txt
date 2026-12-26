@@ -1,0 +1,1126 @@
+-- Player Viewer & Teleport GUI (Oldest-to-Newest + Pin + View-to-Top + LoopGoto Auto-Rejoin + Server Timer/Rejoin Counter + Avatar Thumbnails + Goto Coordinate + Toggle + Safe Close + Unload Confirm)
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+
+local localPlayer = Players.LocalPlayer
+
+local function getGuiParent()
+	local ok, pg = pcall(function()
+		return localPlayer and localPlayer:WaitForChild("PlayerGui", 5)
+	end)
+	if ok and pg then
+		return pg
+	end
+	local okCore, cg = pcall(function()
+		return gethui and gethui() or CoreGui
+	end)
+	return (okCore and cg) or workspace
+end
+
+local guiParent = getGuiParent()
+if guiParent:FindFirstChild("PlayerTPGUI") then
+	guiParent.PlayerTPGUI:Destroy()
+end
+
+local MAIN_SIZE = UDim2.fromOffset(382, 395)
+local MAIN_POS = UDim2.new(0, 150, 0.5, -197)
+local HEADER_HEIGHT = 42
+local GUI_TRANSPARENCY = 0.55
+local ROW_HEIGHT = 64
+
+local connections = {}
+local rowRefs = {} -- [UserId] = { row, avatarImg, lblDist, lblMeta, lblName, pinBtn, viewBtn, loopBtn }
+local avatarCache = {} -- [UserId] = rbxthumb/content string
+local avatarLoading = {} -- [UserId] = true
+local isUnloaded = false
+local isFlingEnabled = false
+local isCoordOpen = false
+
+local selectedUserId = nil
+local loopTargetUserId = nil
+local loopTargetPlayer = nil
+local pinnedUserIds = {} -- [UserId] = true
+local joinOrder = {} -- [UserId] = nomor urut join (terlama = kecil)
+local joinCounter = 0
+
+local sessionStart = {} -- [UserId] = os.clock() saat masuk sesi ini
+local rejoinCount = {} -- [UserId] = jumlah rejoin di server ini
+local leftOnce = {} -- [UserId] = true jika pernah keluar dari server ini
+
+local savedCoord = nil -- Vector3 terakhir yang di-save
+
+local function trackConn(conn)
+	table.insert(connections, conn)
+	return conn
+end
+
+local function formatDuration(sec)
+	sec = math.max(0, math.floor(sec or 0))
+	local h = math.floor(sec / 3600)
+	local m = math.floor((sec % 3600) / 60)
+	local s = sec % 60
+	if h > 0 then
+		return string.format("%dh,%dm,%ds", h, m, s)
+	end
+	return string.format("%dm,%ds", m, s)
+end
+
+local function formatCoord(pos)
+	if not pos then return "-" end
+	return string.format("%.1f, %.1f, %.1f", pos.X, pos.Y, pos.Z)
+end
+
+local function parseCoordText(raw)
+	if type(raw) ~= "string" then return nil end
+	local cleaned = raw:gsub("[%(%)%[%]]", " "):gsub("[,;]+", " ")
+	local nums = {}
+	for token in cleaned:gmatch("[-+]?%d*%.?%d+") do
+		local n = tonumber(token)
+		if n then
+			table.insert(nums, n)
+			if #nums == 3 then break end
+		end
+	end
+	if #nums == 3 then
+		return Vector3.new(nums[1], nums[2], nums[3])
+	end
+	return nil
+end
+
+local function registerJoinOrder(plr, isRejoinEvent)
+	if not plr or plr == localPlayer then return end
+	local uid = plr.UserId
+	if not joinOrder[uid] then
+		joinCounter += 1
+		joinOrder[uid] = joinCounter
+	end
+	if isRejoinEvent and leftOnce[uid] then
+		rejoinCount[uid] = (rejoinCount[uid] or 0) + 1
+		leftOnce[uid] = false
+	elseif rejoinCount[uid] == nil then
+		rejoinCount[uid] = 0
+	end
+	sessionStart[uid] = os.clock()
+end
+
+for _, plr in ipairs(Players:GetPlayers()) do
+	registerJoinOrder(plr, false)
+end
+
+local function applyAvatarAsync(uid, imgLabel)
+	if not imgLabel or isUnloaded then return end
+	if avatarCache[uid] then
+		imgLabel.Image = avatarCache[uid]
+		return
+	end
+	if avatarLoading[uid] then return end
+	avatarLoading[uid] = true
+
+	task.spawn(function()
+		local content = nil
+		local ok, url = pcall(function()
+			return Players:GetUserThumbnailAsync(
+				uid,
+				Enum.ThumbnailType.HeadShot,
+				Enum.ThumbnailSize.Size100x100
+			)
+		end)
+		if ok and type(url) == "string" and #url > 0 then
+			content = url
+		else
+			content = string.format("rbxthumb://type=AvatarHeadShot&id=%d&w=150&h=150", uid)
+		end
+
+		avatarCache[uid] = content
+		avatarLoading[uid] = nil
+
+		local refs = rowRefs[uid]
+		if not isUnloaded and refs and refs.avatarImg and refs.avatarImg.Parent then
+			refs.avatarImg.Image = content
+		end
+	end)
+end
+
+local function getRoot(plr)
+	local char = plr and plr.Character
+	return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function resetCameraToSelf()
+	local cam = workspace.CurrentCamera
+	local myHum = localPlayer and localPlayer.Character and localPlayer.Character:FindFirstChildOfClass("Humanoid")
+	if cam and myHum then
+		cam.CameraSubject = myHum
+	end
+end
+
+local function makeDraggable(handle, target)
+	handle.Active = true
+	local dragging = false
+	local dragStart, startPos
+
+	trackConn(handle.InputBegan:Connect(function(input)
+		if isUnloaded then return end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = target.Position
+		end
+	end))
+
+	trackConn(UserInputService.InputChanged:Connect(function(input)
+		if isUnloaded or not dragging then return end
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			local delta = input.Position - dragStart
+			target.Position = UDim2.new(
+				startPos.X.Scale, startPos.X.Offset + delta.X,
+				startPos.Y.Scale, startPos.Y.Offset + delta.Y
+			)
+		end
+	end))
+
+	trackConn(UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end))
+end
+
+-- ScreenGui
+local gui = Instance.new("ScreenGui")
+gui.Name = "PlayerTPGUI"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 999999
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = guiParent
+
+-- Floating Toggle Button
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Name = "ToggleButton"
+toggleBtn.Size = UDim2.fromOffset(146, 38)
+toggleBtn.Position = UDim2.new(0, 16, 0.5, -19)
+toggleBtn.BackgroundColor3 = Color3.fromRGB(28, 31, 39)
+toggleBtn.BackgroundTransparency = GUI_TRANSPARENCY
+toggleBtn.Text = "   Players TP: ON"
+toggleBtn.TextColor3 = Color3.fromRGB(240, 244, 255)
+toggleBtn.Font = Enum.Font.GothamBold
+toggleBtn.TextSize = 13
+toggleBtn.Active = true
+toggleBtn.ZIndex = 20
+toggleBtn.Parent = gui
+Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 10)
+
+local toggleStroke = Instance.new("UIStroke")
+toggleStroke.Color = Color3.fromRGB(56, 139, 253)
+toggleStroke.Transparency = 0.25
+toggleStroke.Thickness = 1.2
+toggleStroke.Parent = toggleBtn
+
+local dragGrip = Instance.new("TextButton")
+dragGrip.Name = "DragGrip"
+dragGrip.Size = UDim2.fromOffset(22, 38)
+dragGrip.Position = UDim2.fromOffset(0, 0)
+dragGrip.BackgroundColor3 = Color3.fromRGB(56, 139, 253)
+dragGrip.BackgroundTransparency = 0.45
+dragGrip.Text = "::"
+dragGrip.TextColor3 = Color3.fromRGB(255, 255, 255)
+dragGrip.Font = Enum.Font.GothamBold
+dragGrip.TextSize = 12
+dragGrip.ZIndex = 21
+dragGrip.Parent = toggleBtn
+Instance.new("UICorner", dragGrip).CornerRadius = UDim.new(0, 10)
+makeDraggable(dragGrip, toggleBtn)
+
+-- Main Frame
+local main = Instance.new("Frame")
+main.Name = "Main"
+main.Size = MAIN_SIZE
+main.Position = MAIN_POS
+main.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+main.BackgroundTransparency = GUI_TRANSPARENCY
+main.BorderSizePixel = 0
+main.Active = true
+main.Visible = true
+main.ZIndex = 10
+main.Parent = gui
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 12)
+
+local mainStroke = Instance.new("UIStroke")
+mainStroke.Color = Color3.fromRGB(55, 62, 78)
+mainStroke.Transparency = 0.3
+mainStroke.Thickness = 1
+mainStroke.Parent = main
+
+-- Header
+local header = Instance.new("Frame")
+header.Size = UDim2.new(1, 0, 0, HEADER_HEIGHT)
+header.BackgroundColor3 = Color3.fromRGB(28, 31, 39)
+header.BackgroundTransparency = GUI_TRANSPARENCY
+header.BorderSizePixel = 0
+header.ZIndex = 12
+header.Parent = main
+Instance.new("UICorner", header).CornerRadius = UDim.new(0, 12)
+makeDraggable(header, main)
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -246, 1, 0)
+title.Position = UDim2.fromOffset(14, 0)
+title.BackgroundTransparency = 1
+title.Text = "Player TP (0 players)"
+title.TextColor3 = Color3.fromRGB(240, 244, 255)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 14
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.TextTruncate = Enum.TextTruncate.AtEnd
+title.ZIndex = 13
+title.Parent = header
+
+-- Coord Menu Toggle (📍)
+local coordBtn = Instance.new("TextButton")
+coordBtn.Size = UDim2.fromOffset(54, 28)
+coordBtn.Position = UDim2.new(1, -232, 0.5, -14)
+coordBtn.BackgroundColor3 = Color3.fromRGB(52, 58, 72)
+coordBtn.BackgroundTransparency = GUI_TRANSPARENCY
+coordBtn.Text = "Coord"
+coordBtn.TextColor3 = Color3.fromRGB(240, 244, 255)
+coordBtn.Font = Enum.Font.GothamBold
+coordBtn.TextSize = 11
+coordBtn.ZIndex = 14
+coordBtn.Parent = header
+Instance.new("UICorner", coordBtn).CornerRadius = UDim.new(0, 6)
+
+-- Toggle Fling - sebelah kiri ikon sampah (🗑)
+local flingBtn = Instance.new("TextButton")
+flingBtn.Name = "FlingToggle"
+flingBtn.Size = UDim2.fromOffset(66, 28)
+flingBtn.Position = UDim2.new(1, -172, 0.5, -14)
+flingBtn.BackgroundColor3 = Color3.fromRGB(42, 47, 58)
+flingBtn.BackgroundTransparency = GUI_TRANSPARENCY
+flingBtn.Text = "Fling: OFF"
+flingBtn.TextColor3 = Color3.fromRGB(220, 225, 240)
+flingBtn.Font = Enum.Font.GothamBold
+flingBtn.TextSize = 11
+flingBtn.ZIndex = 14
+flingBtn.Parent = header
+Instance.new("UICorner", flingBtn).CornerRadius = UDim.new(0, 6)
+
+-- Destroy / Unload (🗑) - samping kanan toggle fling
+local unloadBtn = Instance.new("TextButton")
+unloadBtn.Size = UDim2.fromOffset(28, 28)
+unloadBtn.Position = UDim2.new(1, -100, 0.5, -14)
+unloadBtn.BackgroundColor3 = Color3.fromRGB(196, 118, 28)
+unloadBtn.BackgroundTransparency = GUI_TRANSPARENCY
+unloadBtn.Text = "🗑"
+unloadBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+unloadBtn.Font = Enum.Font.GothamBold
+unloadBtn.TextSize = 13
+unloadBtn.ZIndex = 14
+unloadBtn.Parent = header
+Instance.new("UICorner", unloadBtn).CornerRadius = UDim.new(0, 6)
+
+-- Close / Hide GUI (×) - kanan
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.fromOffset(28, 28)
+closeBtn.Position = UDim2.new(1, -34, 0.5, -14)
+closeBtn.BackgroundColor3 = Color3.fromRGB(165, 55, 68)
+closeBtn.BackgroundTransparency = GUI_TRANSPARENCY
+closeBtn.Text = "×"
+closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 16
+closeBtn.ZIndex = 14
+closeBtn.Parent = header
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+
+-- Body
+local body = Instance.new("Frame")
+body.Size = UDim2.new(1, 0, 1, -HEADER_HEIGHT)
+body.Position = UDim2.fromOffset(0, HEADER_HEIGHT)
+body.BackgroundTransparency = 1
+body.ZIndex = 11
+body.Parent = main
+
+local searchBox = Instance.new("TextBox")
+searchBox.Size = UDim2.new(1, -24, 0, 34)
+searchBox.Position = UDim2.fromOffset(12, 12)
+searchBox.BackgroundColor3 = Color3.fromRGB(32, 36, 46)
+searchBox.BackgroundTransparency = GUI_TRANSPARENCY
+searchBox.PlaceholderText = "Cari nama / display name..."
+searchBox.PlaceholderColor3 = Color3.fromRGB(130, 140, 160)
+searchBox.Text = ""
+searchBox.TextColor3 = Color3.fromRGB(245, 248, 255)
+searchBox.Font = Enum.Font.Gotham
+searchBox.TextSize = 13
+searchBox.ClearTextOnFocus = false
+searchBox.ZIndex = 12
+searchBox.Parent = body
+Instance.new("UICorner", searchBox).CornerRadius = UDim.new(0, 8)
+
+local stopLoopBtn = Instance.new("TextButton")
+stopLoopBtn.Size = UDim2.fromOffset(96, 34)
+stopLoopBtn.Position = UDim2.new(1, -108, 0, 12)
+stopLoopBtn.BackgroundColor3 = Color3.fromRGB(165, 55, 68)
+stopLoopBtn.BackgroundTransparency = GUI_TRANSPARENCY
+stopLoopBtn.Text = "Stop Loop"
+stopLoopBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+stopLoopBtn.Font = Enum.Font.GothamBold
+stopLoopBtn.TextSize = 12
+stopLoopBtn.Visible = false
+stopLoopBtn.ZIndex = 12
+stopLoopBtn.Parent = body
+Instance.new("UICorner", stopLoopBtn).CornerRadius = UDim.new(0, 8)
+
+-- Goto Coordinate Panel
+local coordPanel = Instance.new("Frame")
+coordPanel.Name = "CoordPanel"
+coordPanel.Size = UDim2.new(1, -24, 0, 96)
+coordPanel.Position = UDim2.fromOffset(12, 54)
+coordPanel.BackgroundColor3 = Color3.fromRGB(24, 28, 38)
+coordPanel.BackgroundTransparency = GUI_TRANSPARENCY
+coordPanel.BorderSizePixel = 0
+coordPanel.Visible = false
+coordPanel.ZIndex = 13
+coordPanel.Parent = body
+Instance.new("UICorner", coordPanel).CornerRadius = UDim.new(0, 8)
+
+local coordStroke = Instance.new("UIStroke")
+coordStroke.Color = Color3.fromRGB(56, 139, 253)
+coordStroke.Transparency = 0.45
+coordStroke.Thickness = 1
+coordStroke.Parent = coordPanel
+
+local coordInput = Instance.new("TextBox")
+coordInput.Size = UDim2.new(1, -92, 0, 30)
+coordInput.Position = UDim2.fromOffset(8, 8)
+coordInput.BackgroundColor3 = Color3.fromRGB(16, 19, 26)
+coordInput.BackgroundTransparency = 0.25
+coordInput.PlaceholderText = "X, Y, Z (contoh: 120.5, 15, -40)"
+coordInput.PlaceholderColor3 = Color3.fromRGB(130, 140, 160)
+coordInput.Text = ""
+coordInput.TextColor3 = Color3.fromRGB(245, 248, 255)
+coordInput.Font = Enum.Font.Code
+coordInput.TextSize = 11
+coordInput.ClearTextOnFocus = false
+coordInput.ZIndex = 14
+coordInput.Parent = coordPanel
+Instance.new("UICorner", coordInput).CornerRadius = UDim.new(0, 6)
+
+local gotoCoordBtn = Instance.new("TextButton")
+gotoCoordBtn.Size = UDim2.fromOffset(76, 30)
+gotoCoordBtn.Position = UDim2.new(1, -84, 0, 8)
+gotoCoordBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 102)
+gotoCoordBtn.BackgroundTransparency = GUI_TRANSPARENCY
+gotoCoordBtn.Text = "Goto"
+gotoCoordBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+gotoCoordBtn.Font = Enum.Font.GothamBold
+gotoCoordBtn.TextSize = 12
+gotoCoordBtn.ZIndex = 14
+gotoCoordBtn.Parent = coordPanel
+Instance.new("UICorner", gotoCoordBtn).CornerRadius = UDim.new(0, 6)
+
+local saveCoordBtn = Instance.new("TextButton")
+saveCoordBtn.Size = UDim2.fromOffset(78, 26)
+saveCoordBtn.Position = UDim2.fromOffset(8, 44)
+saveCoordBtn.BackgroundColor3 = Color3.fromRGB(56, 139, 253)
+saveCoordBtn.BackgroundTransparency = GUI_TRANSPARENCY
+saveCoordBtn.Text = "Save Pos"
+saveCoordBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+saveCoordBtn.Font = Enum.Font.GothamBold
+saveCoordBtn.TextSize = 11
+saveCoordBtn.ZIndex = 14
+saveCoordBtn.Parent = coordPanel
+Instance.new("UICorner", saveCoordBtn).CornerRadius = UDim.new(0, 6)
+
+local copyCoordBtn = Instance.new("TextButton")
+copyCoordBtn.Size = UDim2.fromOffset(62, 26)
+copyCoordBtn.Position = UDim2.fromOffset(92, 44)
+copyCoordBtn.BackgroundColor3 = Color3.fromRGB(78, 88, 110)
+copyCoordBtn.BackgroundTransparency = GUI_TRANSPARENCY
+copyCoordBtn.Text = "Copy"
+copyCoordBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+copyCoordBtn.Font = Enum.Font.GothamBold
+copyCoordBtn.TextSize = 11
+copyCoordBtn.ZIndex = 14
+copyCoordBtn.Parent = coordPanel
+Instance.new("UICorner", copyCoordBtn).CornerRadius = UDim.new(0, 6)
+
+local clearCoordBtn = Instance.new("TextButton")
+clearCoordBtn.Size = UDim2.fromOffset(62, 26)
+clearCoordBtn.Position = UDim2.fromOffset(160, 44)
+clearCoordBtn.BackgroundColor3 = Color3.fromRGB(165, 55, 68)
+clearCoordBtn.BackgroundTransparency = GUI_TRANSPARENCY
+clearCoordBtn.Text = "Clear"
+clearCoordBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+clearCoordBtn.Font = Enum.Font.GothamBold
+clearCoordBtn.TextSize = 11
+clearCoordBtn.ZIndex = 14
+clearCoordBtn.Parent = coordPanel
+Instance.new("UICorner", clearCoordBtn).CornerRadius = UDim.new(0, 6)
+
+local coordStatus = Instance.new("TextLabel")
+coordStatus.Size = UDim2.new(1, -16, 0, 18)
+coordStatus.Position = UDim2.fromOffset(8, 74)
+coordStatus.BackgroundTransparency = 1
+coordStatus.Text = "Saved: - | Masukkan X, Y, Z"
+coordStatus.TextColor3 = Color3.fromRGB(185, 198, 220)
+coordStatus.Font = Enum.Font.Code
+coordStatus.TextSize = 10
+coordStatus.TextXAlignment = Enum.TextXAlignment.Left
+coordStatus.TextTruncate = Enum.TextTruncate.AtEnd
+coordStatus.ZIndex = 14
+coordStatus.Parent = coordPanel
+
+local list = Instance.new("ScrollingFrame")
+list.Size = UDim2.new(1, -24, 1, -66)
+list.Position = UDim2.fromOffset(12, 56)
+list.BackgroundColor3 = Color3.fromRGB(15, 17, 22)
+list.BackgroundTransparency = GUI_TRANSPARENCY
+list.BorderSizePixel = 0
+list.ScrollBarThickness = 5
+list.ScrollBarImageTransparency = 0.35
+list.CanvasSize = UDim2.fromOffset(0, 0)
+list.AutomaticCanvasSize = Enum.AutomaticSize.Y
+list.ZIndex = 12
+list.Parent = body
+Instance.new("UICorner", list).CornerRadius = UDim.new(0, 8)
+
+local layout = Instance.new("UIListLayout")
+layout.Padding = UDim.new(0, 6)
+layout.Parent = list
+
+local pad = Instance.new("UIPadding")
+pad.PaddingTop = UDim.new(0, 6)
+pad.PaddingBottom = UDim.new(0, 6)
+pad.PaddingLeft = UDim.new(0, 6)
+pad.PaddingRight = UDim.new(0, 6)
+pad.Parent = list
+
+-- Confirm Unload Dialog (Yes / No)
+local confirmBackdrop = Instance.new("Frame")
+confirmBackdrop.Size = UDim2.new(1, 0, 1, 0)
+confirmBackdrop.BackgroundColor3 = Color3.fromRGB(10, 12, 16)
+confirmBackdrop.BackgroundTransparency = GUI_TRANSPARENCY
+confirmBackdrop.BorderSizePixel = 0
+confirmBackdrop.Active = true
+confirmBackdrop.Visible = false
+confirmBackdrop.ZIndex = 30
+confirmBackdrop.Parent = gui
+
+local confirmBox = Instance.new("Frame")
+confirmBox.Size = UDim2.fromOffset(250, 126)
+confirmBox.Position = UDim2.new(0, 180, 0.5, -63)
+confirmBox.BackgroundColor3 = Color3.fromRGB(24, 27, 35)
+confirmBox.BackgroundTransparency = GUI_TRANSPARENCY
+confirmBox.BorderSizePixel = 0
+confirmBox.Active = true
+confirmBox.ZIndex = 31
+confirmBox.Parent = confirmBackdrop
+Instance.new("UICorner", confirmBox).CornerRadius = UDim.new(0, 12)
+
+local confirmStroke = Instance.new("UIStroke")
+confirmStroke.Color = Color3.fromRGB(196, 118, 28)
+confirmStroke.Transparency = 0.2
+confirmStroke.Thickness = 1.2
+confirmStroke.Parent = confirmBox
+
+local confirmTitle = Instance.new("TextLabel")
+confirmTitle.Size = UDim2.new(1, -24, 0, 24)
+confirmTitle.Position = UDim2.fromOffset(12, 12)
+confirmTitle.BackgroundTransparency = 1
+confirmTitle.Text = "Unload Player TP GUI?"
+confirmTitle.TextColor3 = Color3.fromRGB(255, 244, 225)
+confirmTitle.Font = Enum.Font.GothamBold
+confirmTitle.TextSize = 14
+confirmTitle.ZIndex = 32
+confirmTitle.Parent = confirmBox
+
+local confirmDesc = Instance.new("TextLabel")
+confirmDesc.Size = UDim2.new(1, -24, 0, 34)
+confirmDesc.Position = UDim2.fromOffset(12, 36)
+confirmDesc.BackgroundTransparency = 1
+confirmDesc.Text = "GUI, pin, dan loop goto akan dilepas."
+confirmDesc.TextColor3 = Color3.fromRGB(195, 203, 220)
+confirmDesc.Font = Enum.Font.Gotham
+confirmDesc.TextSize = 12
+confirmDesc.TextWrapped = true
+confirmDesc.ZIndex = 32
+confirmDesc.Parent = confirmBox
+
+local yesBtn = Instance.new("TextButton")
+yesBtn.Size = UDim2.fromOffset(106, 32)
+yesBtn.Position = UDim2.fromOffset(14, 80)
+yesBtn.BackgroundColor3 = Color3.fromRGB(185, 55, 68)
+yesBtn.BackgroundTransparency = GUI_TRANSPARENCY
+yesBtn.Text = "Yes"
+yesBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+yesBtn.Font = Enum.Font.GothamBold
+yesBtn.TextSize = 13
+yesBtn.ZIndex = 32
+yesBtn.Parent = confirmBox
+Instance.new("UICorner", yesBtn).CornerRadius = UDim.new(0, 8)
+
+local noBtn = Instance.new("TextButton")
+noBtn.Size = UDim2.fromOffset(106, 32)
+noBtn.Position = UDim2.fromOffset(130, 80)
+noBtn.BackgroundColor3 = Color3.fromRGB(52, 58, 72)
+noBtn.BackgroundTransparency = GUI_TRANSPARENCY
+noBtn.Text = "No"
+noBtn.TextColor3 = Color3.fromRGB(240, 244, 255)
+noBtn.Font = Enum.Font.GothamBold
+noBtn.TextSize = 13
+noBtn.ZIndex = 32
+noBtn.Parent = confirmBox
+Instance.new("UICorner", noBtn).CornerRadius = UDim.new(0, 8)
+
+local function refreshCoordLayout()
+	if isUnloaded then return end
+	coordPanel.Visible = isCoordOpen
+	coordBtn.BackgroundColor3 = isCoordOpen and Color3.fromRGB(56, 139, 253) or Color3.fromRGB(52, 58, 72)
+	if isCoordOpen then
+		list.Position = UDim2.fromOffset(12, 158)
+		list.Size = UDim2.new(1, -24, 1, -168)
+	else
+		list.Position = UDim2.fromOffset(12, 56)
+		list.Size = UDim2.new(1, -24, 1, -66)
+	end
+end
+
+local function refreshToggleVisual()
+	if isUnloaded then return end
+	local isOpen = main.Visible
+	toggleBtn.Text = isOpen and "   Players TP: ON" or "   Players TP: OFF"
+	toggleStroke.Color = isOpen and Color3.fromRGB(56, 139, 253) or Color3.fromRGB(95, 105, 125)
+end
+
+local function refreshFlingVisual()
+	if isUnloaded then return end
+	flingBtn.Text = isFlingEnabled and "Fling: ON" or "Fling: OFF"
+	flingBtn.BackgroundColor3 = isFlingEnabled and Color3.fromRGB(46, 160, 102) or Color3.fromRGB(42, 47, 58)
+	flingBtn.TextColor3 = isFlingEnabled and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(220, 225, 240)
+end
+
+local function setGuiVisible(state)
+	if isUnloaded then return end
+	main.Visible = state
+	refreshToggleVisual()
+end
+
+local function setConfirmVisible(state)
+	if isUnloaded then return end
+	confirmBackdrop.Visible = state
+	unloadBtn.Active = not state
+end
+
+local function refreshLoopUi()
+	if isUnloaded then return end
+	local active = loopTargetUserId ~= nil
+	stopLoopBtn.Visible = active
+	searchBox.Size = active and UDim2.new(1, -116, 0, 34) or UDim2.new(1, -24, 0, 34)
+end
+
+local function setLoopTarget(plr)
+	if plr then
+		loopTargetPlayer = plr
+		loopTargetUserId = plr.UserId
+	else
+		loopTargetPlayer = nil
+		loopTargetUserId = nil
+	end
+	refreshLoopUi()
+end
+
+local function unloadScript()
+	if isUnloaded then return end
+	isUnloaded = true
+	isFlingEnabled = false
+	selectedUserId = nil
+	loopTargetPlayer = nil
+	loopTargetUserId = nil
+	savedCoord = nil
+	table.clear(pinnedUserIds)
+	table.clear(joinOrder)
+	table.clear(sessionStart)
+	table.clear(rejoinCount)
+	table.clear(leftOnce)
+	table.clear(rowRefs)
+	resetCameraToSelf()
+
+	for _, conn in ipairs(connections) do
+		if conn and conn.Connected then
+			conn:Disconnect()
+		end
+	end
+	table.clear(connections)
+
+	if gui and gui.Parent then
+		gui:Destroy()
+	end
+end
+
+local function teleportToPlayer(targetPlr)
+	if not targetPlr or targetPlr == localPlayer then return end
+	local myRoot = getRoot(localPlayer)
+	local targetRoot = getRoot(targetPlr)
+	if myRoot and targetRoot then
+		myRoot.CFrame = targetRoot.CFrame * CFrame.new(0, 0, 3.5)
+	end
+end
+
+local function teleportToCoord(vec3)
+	if not vec3 then return false end
+	local myRoot = getRoot(localPlayer)
+	if not myRoot then return false end
+	myRoot.CFrame = CFrame.new(vec3)
+	return true
+end
+
+local function getSortPriority(plr)
+	local isPinned = pinnedUserIds[plr.UserId] == true
+	local isViewing = selectedUserId == plr.UserId
+	if isPinned and isViewing then
+		return 0
+	elseif isPinned then
+		return 1
+	elseif isViewing then
+		return 2
+	else
+		return 3
+	end
+end
+
+local function updateRowLiveStats(plr, refs)
+	if not refs or not plr or plr.Parent ~= Players then return end
+	local uid = plr.UserId
+
+	local myRoot = getRoot(localPlayer)
+	local targetRoot = getRoot(plr)
+	if myRoot and targetRoot then
+		refs.lblDist.Text = string.format("%.0f studs", (myRoot.Position - targetRoot.Position).Magnitude)
+	else
+		refs.lblDist.Text = "Offline/NoRoot"
+	end
+
+	local elapsed = sessionStart[uid] and (os.clock() - sessionStart[uid]) or 0
+	local times = rejoinCount[uid] or 0
+	refs.lblMeta.Text = string.format("in server (%s)\nrejoin sebanyak (%d times)", formatDuration(elapsed), times)
+end
+
+local function refreshPlayerList()
+	if isUnloaded then return end
+
+	table.clear(rowRefs)
+	for _, child in ipairs(list:GetChildren()) do
+		if child:IsA("Frame") then
+			child:Destroy()
+		end
+	end
+
+	local query = searchBox.Text:lower():gsub("^%s+", ""):gsub("%s+$", "")
+	local players = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= localPlayer then
+			registerJoinOrder(plr, false)
+			table.insert(players, plr)
+		end
+	end
+
+	-- Urutkan: Pin/View di atas, lalu terlama ke terbaru berdasarkan urutan join
+	table.sort(players, function(a, b)
+		local pa, pb = getSortPriority(a), getSortPriority(b)
+		if pa ~= pb then
+			return pa < pb
+		end
+		return (joinOrder[a.UserId] or math.huge) < (joinOrder[b.UserId] or math.huge)
+	end)
+
+	local shownCount = 0
+
+	for _, plr in ipairs(players) do
+		local matchQuery = query == ""
+			or plr.Name:lower():find(query, 1, true)
+			or plr.DisplayName:lower():find(query, 1, true)
+
+		if matchQuery then
+			shownCount += 1
+			local uid = plr.UserId
+			local isPinned = pinnedUserIds[uid] == true
+			local isViewing = selectedUserId == uid
+			local isLooping = loopTargetUserId == uid
+
+			local row = Instance.new("Frame")
+			row.Size = UDim2.new(1, 0, 0, ROW_HEIGHT)
+			row.BackgroundColor3 = isViewing and Color3.fromRGB(40, 62, 96)
+				or (isPinned and Color3.fromRGB(58, 49, 28) or Color3.fromRGB(28, 32, 42))
+			row.BackgroundTransparency = GUI_TRANSPARENCY
+			row.BorderSizePixel = 0
+			row.ZIndex = 13
+			row.Parent = list
+			Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
+
+			-- Avatar di sisi kiri baris
+			local avatarHolder = Instance.new("Frame")
+			avatarHolder.Size = UDim2.fromOffset(46, 46)
+			avatarHolder.Position = UDim2.new(0, 8, 0.5, -23)
+			avatarHolder.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
+			avatarHolder.BackgroundTransparency = 0.25
+			avatarHolder.BorderSizePixel = 0
+			avatarHolder.ZIndex = 14
+			avatarHolder.Parent = row
+			Instance.new("UICorner", avatarHolder).CornerRadius = UDim.new(0, 10)
+
+			local avatarStroke = Instance.new("UIStroke")
+			avatarStroke.Thickness = (isLooping or isViewing) and 1.6 or 1
+			avatarStroke.Transparency = 0.2
+			avatarStroke.Color = isLooping and Color3.fromRGB(196, 118, 28)
+				or (isViewing and Color3.fromRGB(56, 139, 253) or Color3.fromRGB(70, 78, 96))
+			avatarStroke.Parent = avatarHolder
+
+			local avatarImg = Instance.new("ImageLabel")
+			avatarImg.Size = UDim2.fromScale(1, 1)
+			avatarImg.BackgroundTransparency = 1
+			avatarImg.ScaleType = Enum.ScaleType.Crop
+			avatarImg.ZIndex = 15
+			avatarImg.Parent = avatarHolder
+			Instance.new("UICorner", avatarImg).CornerRadius = UDim.new(0, 10)
+
+			local prefix = (isPinned and "📌 " or "") .. (isViewing and "👁 " or "")
+			local lblName = Instance.new("TextLabel")
+			lblName.Size = UDim2.new(1, -242, 0, 18)
+			lblName.Position = UDim2.fromOffset(62, 5)
+			lblName.BackgroundTransparency = 1
+			lblName.Text = prefix .. ((plr.DisplayName == plr.Name) and plr.Name or string.format("%s (@%s)", plr.DisplayName, plr.Name))
+			lblName.TextColor3 = Color3.fromRGB(240, 244, 255)
+			lblName.Font = Enum.Font.GothamBold
+			lblName.TextSize = 12
+			lblName.TextXAlignment = Enum.TextXAlignment.Left
+			lblName.TextTruncate = Enum.TextTruncate.AtEnd
+			lblName.ZIndex = 14
+			lblName.Parent = row
+
+			local lblDist = Instance.new("TextLabel")
+			lblDist.Size = UDim2.new(0, 68, 0, 16)
+			lblDist.Position = UDim2.fromOffset(62, 24)
+			lblDist.BackgroundTransparency = 1
+			lblDist.TextColor3 = Color3.fromRGB(165, 176, 198)
+			lblDist.Font = Enum.Font.Code
+			lblDist.TextSize = 10
+			lblDist.TextXAlignment = Enum.TextXAlignment.Left
+			lblDist.ZIndex = 14
+			lblDist.Parent = row
+
+			local lblMeta = Instance.new("TextLabel")
+			lblMeta.Size = UDim2.new(1, -242, 0, 28)
+			lblMeta.Position = UDim2.fromOffset(62, 36)
+			lblMeta.BackgroundTransparency = 1
+			lblMeta.TextColor3 = Color3.fromRGB(190, 200, 218)
+			lblMeta.Font = Enum.Font.GothamMedium
+			lblMeta.TextSize = 9
+			lblMeta.TextXAlignment = Enum.TextXAlignment.Left
+			lblMeta.TextYAlignment = Enum.TextYAlignment.Top
+			lblMeta.TextWrapped = true
+			lblMeta.ZIndex = 14
+			lblMeta.Parent = row
+
+			-- Pin Button
+			local pinBtn = Instance.new("TextButton")
+			pinBtn.Size = UDim2.fromOffset(30, 30)
+			pinBtn.Position = UDim2.new(1, -176, 0.5, -15)
+			pinBtn.BackgroundColor3 = isPinned and Color3.fromRGB(214, 158, 46) or Color3.fromRGB(52, 58, 72)
+			pinBtn.BackgroundTransparency = GUI_TRANSPARENCY
+			pinBtn.Text = "📌"
+			pinBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+			pinBtn.Font = Enum.Font.GothamBold
+			pinBtn.TextSize = 12
+			pinBtn.ZIndex = 14
+			pinBtn.Parent = row
+			Instance.new("UICorner", pinBtn).CornerRadius = UDim.new(0, 6)
+
+			-- View Button
+			local viewBtn = Instance.new("TextButton")
+			viewBtn.Size = UDim2.fromOffset(54, 30)
+			viewBtn.Position = UDim2.new(1, -142, 0.5, -15)
+			viewBtn.BackgroundColor3 = isViewing and Color3.fromRGB(214, 158, 46) or Color3.fromRGB(56, 139, 253)
+			viewBtn.BackgroundTransparency = GUI_TRANSPARENCY
+			viewBtn.Text = isViewing and "Unview" or "View"
+			viewBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+			viewBtn.Font = Enum.Font.GothamBold
+			viewBtn.TextSize = 11
+			viewBtn.ZIndex = 14
+			viewBtn.Parent = row
+			Instance.new("UICorner", viewBtn).CornerRadius = UDim.new(0, 6)
+
+			-- Loop Goto Button
+			local loopBtn = Instance.new("TextButton")
+			loopBtn.Size = UDim2.fromOffset(44, 30)
+			loopBtn.Position = UDim2.new(1, -84, 0.5, -15)
+			loopBtn.BackgroundColor3 = isLooping and Color3.fromRGB(196, 118, 28) or Color3.fromRGB(78, 88, 110)
+			loopBtn.BackgroundTransparency = GUI_TRANSPARENCY
+			loopBtn.Text = isLooping and "Stop" or "Loop"
+			loopBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+			loopBtn.Font = Enum.Font.GothamBold
+			loopBtn.TextSize = 11
+			loopBtn.ZIndex = 14
+			loopBtn.Parent = row
+			Instance.new("UICorner", loopBtn).CornerRadius = UDim.new(0, 6)
+
+			-- TP Button
+			local tpBtn = Instance.new("TextButton")
+			tpBtn.Size = UDim2.fromOffset(34, 30)
+			tpBtn.Position = UDim2.new(1, -36, 0.5, -15)
+			tpBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 102)
+			tpBtn.BackgroundTransparency = GUI_TRANSPARENCY
+			tpBtn.Text = "TP"
+			tpBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+			tpBtn.Font = Enum.Font.GothamBold
+			tpBtn.TextSize = 11
+			tpBtn.ZIndex = 14
+			tpBtn.Parent = row
+			Instance.new("UICorner", tpBtn).CornerRadius = UDim.new(0, 6)
+
+			local refs = {
+				row = row,
+				avatarImg = avatarImg,
+				lblName = lblName,
+				lblDist = lblDist,
+				lblMeta = lblMeta,
+				pinBtn = pinBtn,
+				viewBtn = viewBtn,
+				loopBtn = loopBtn,
+			}
+			rowRefs[uid] = refs
+			applyAvatarAsync(uid, avatarImg)
+			updateRowLiveStats(plr, refs)
+
+			pinBtn.MouseButton1Click:Connect(function()
+				if isUnloaded then return end
+				pinnedUserIds[uid] = not pinnedUserIds[uid] or nil
+				refreshPlayerList()
+				list.CanvasPosition = Vector2.new(0, 0)
+			end)
+
+			viewBtn.MouseButton1Click:Connect(function()
+				if isUnloaded then return end
+				local cam = workspace.CurrentCamera
+				if not cam then return end
+
+				if selectedUserId == uid then
+					selectedUserId = nil
+					resetCameraToSelf()
+				else
+					local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
+					if hum then
+						selectedUserId = uid
+						cam.CameraSubject = hum
+					end
+				end
+				refreshPlayerList()
+				list.CanvasPosition = Vector2.new(0, 0)
+			end)
+
+			loopBtn.MouseButton1Click:Connect(function()
+				if isUnloaded then return end
+				if loopTargetUserId == uid then
+					setLoopTarget(nil)
+				else
+					setLoopTarget(plr)
+					teleportToPlayer(plr)
+				end
+				refreshPlayerList()
+			end)
+
+			tpBtn.MouseButton1Click:Connect(function()
+				if isUnloaded then return end
+				teleportToPlayer(plr)
+			end)
+		end
+	end
+
+	local unit = (shownCount == 1) and "player" or "players"
+	title.Text = string.format("Player TP (%d %s)", shownCount, unit)
+end
+
+-- Controls
+trackConn(toggleBtn.MouseButton1Click:Connect(function()
+	setGuiVisible(not main.Visible)
+end))
+
+trackConn(closeBtn.MouseButton1Click:Connect(function()
+	setGuiVisible(false)
+end))
+
+trackConn(coordBtn.MouseButton1Click:Connect(function()
+	if isUnloaded then return end
+	isCoordOpen = not isCoordOpen
+	refreshCoordLayout()
+end))
+
+trackConn(saveCoordBtn.MouseButton1Click:Connect(function()
+	if isUnloaded then return end
+	local root = getRoot(localPlayer)
+	if not root then
+		coordStatus.Text = "Saved: - | Root tidak ditemukan"
+		return
+	end
+	savedCoord = root.Position
+	coordInput.Text = formatCoord(savedCoord)
+	coordStatus.Text = "Saved: " .. formatCoord(savedCoord)
+end))
+
+trackConn(gotoCoordBtn.MouseButton1Click:Connect(function()
+	if isUnloaded then return end
+	local targetVec = parseCoordText(coordInput.Text) or savedCoord
+	if not targetVec then
+		coordStatus.Text = "Format salah! Pakai X, Y, Z"
+		return
+	end
+	if teleportToCoord(targetVec) then
+		coordStatus.Text = "TP ke: " .. formatCoord(targetVec)
+	else
+		coordStatus.Text = "Gagal TP (Root tidak ada)"
+	end
+end))
+
+trackConn(copyCoordBtn.MouseButton1Click:Connect(function()
+	if isUnloaded then return end
+	local targetVec = parseCoordText(coordInput.Text) or savedCoord
+	if not targetVec then
+		local root = getRoot(localPlayer)
+		targetVec = root and root.Position
+	end
+	if not targetVec then
+		coordStatus.Text = "Tidak ada koordinat untuk di-copy"
+		return
+	end
+	local textOut = formatCoord(targetVec)
+	if type(setclipboard) == "function" then
+		pcall(setclipboard, textOut)
+		coordStatus.Text = "Copied: " .. textOut
+	else
+		coordInput.Text = textOut
+		coordStatus.Text = "Clipboard tdk tersedia, diisi ke box"
+	end
+end))
+
+trackConn(clearCoordBtn.MouseButton1Click:Connect(function()
+	if isUnloaded then return end
+	savedCoord = nil
+	coordInput.Text = ""
+	coordStatus.Text = "Saved: - | Dihapus"
+end))
+
+trackConn(flingBtn.MouseButton1Click:Connect(function()
+	if isUnloaded then return end
+	isFlingEnabled = not isFlingEnabled
+	refreshFlingVisual()
+end))
+
+trackConn(unloadBtn.MouseButton1Click:Connect(function()
+	setConfirmVisible(true)
+end))
+
+trackConn(noBtn.MouseButton1Click:Connect(function()
+	setConfirmVisible(false)
+end))
+
+trackConn(yesBtn.MouseButton1Click:Connect(function()
+	unloadScript()
+end))
+
+trackConn(stopLoopBtn.MouseButton1Click:Connect(function()
+	setLoopTarget(nil)
+	refreshPlayerList()
+end))
+
+trackConn(searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+	refreshPlayerList()
+end))
+
+-- PlayerAdded & PlayerRemoving (Rejoin counter, timer reset, auto-resume Loop & View)
+trackConn(Players.PlayerAdded:Connect(function(plr)
+	registerJoinOrder(plr, true)
+
+	if loopTargetUserId and plr.UserId == loopTargetUserId then
+		loopTargetPlayer = plr
+		refreshLoopUi()
+		task.spawn(function()
+			local char = plr.Character or plr.CharacterAdded:Wait()
+			if char and not isUnloaded and loopTargetUserId == plr.UserId then
+				teleportToPlayer(plr)
+			end
+		end)
+	end
+
+	if selectedUserId and plr.UserId == selectedUserId then
+		task.spawn(function()
+			local char = plr.Character or plr.CharacterAdded:Wait()
+			local hum = char and char:WaitForChild("Humanoid", 5)
+			local cam = workspace.CurrentCamera
+			if hum and cam and not isUnloaded and selectedUserId == plr.UserId then
+				cam.CameraSubject = hum
+			end
+		end)
+	end
+
+	refreshPlayerList()
+end))
+
+trackConn(Players.PlayerRemoving:Connect(function(plr)
+	if plr ~= localPlayer then
+		leftOnce[plr.UserId] = true
+		sessionStart[plr.UserId] = nil
+	end
+	if loopTargetPlayer == plr then
+		loopTargetPlayer = nil -- sengaja TIDAK reset loopTargetUserId
+	end
+	refreshPlayerList()
+end))
+
+-- Live stats (1s) + Loop-teleport heartbeat (0.35s) + Fling velocity
+local lastLoopTick = 0
+local lastStatsTick = 0
+trackConn(RunService.Heartbeat:Connect(function()
+	if isUnloaded then return end
+	local now = os.clock()
+
+	if isFlingEnabled then
+		local myRoot = getRoot(localPlayer)
+		if myRoot then
+			myRoot.AssemblyAngularVelocity = Vector3.new(0, 9999, 0)
+			myRoot.AssemblyLinearVelocity = Vector3.new(120, 80, 120)
+		end
+	end
+
+	if now - lastStatsTick >= 1 then
+		lastStatsTick = now
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= localPlayer then
+				local refs = rowRefs[plr.UserId]
+				if refs then
+					updateRowLiveStats(plr, refs)
+				end
+			end
+		end
+	end
+
+	if loopTargetUserId and (now - lastLoopTick >= 0.35) then
+		lastLoopTick = now
+		local target = loopTargetPlayer
+		if not target or target.Parent ~= Players then
+			target = Players:GetPlayerByUserId(loopTargetUserId)
+			loopTargetPlayer = target
+		end
+		if target and target.Parent == Players then
+			teleportToPlayer(target)
+		end
+	end
+end))
+
+refreshCoordLayout()
+refreshLoopUi()
+refreshToggleVisual()
+refreshFlingVisual()
+refreshPlayerList()
